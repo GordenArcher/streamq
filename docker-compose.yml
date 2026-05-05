@@ -1,0 +1,112 @@
+# Local development and demo setup for streamq.
+#
+# Usage:
+#   docker compose up --build       # build and start
+#   docker compose up -d --build    # start in background
+#   docker compose down             # stop and remove containers
+#   docker compose logs -f streamq  # tail logs
+#
+# The compose file defines two profiles:
+#   default  — just the streamq broker
+#   demo     — broker + a demo producer that publishes test messages
+#
+# Why no database service?
+# streamq v1 is purely in-memory. There's nothing to persist between runs.
+# When disk-backed storage is added (v2), a PostgreSQL or Redis service
+# would be added here.
+
+services:
+  streamq:
+    # Build from the Dockerfile in the current directory.
+    # Specify context explicitly so it's clear where the build root is.
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    # Name the container for easy reference in `docker exec` and logs.
+    container_name: streamq
+
+    ports:
+      # Map host port 8080 to container port 8080.
+      # Change the left side (host) if 8080 is already in use on your machine:
+      #   "9090:8080" would expose the broker on localhost:9090.
+      - "8080:8080"
+
+    environment:
+      # Override .env values at runtime without rebuilding the image.
+      # These take precedence over what's in the .env file baked into the image.
+      SERVER_PORT: "8080"
+      MAX_MESSAGE_RETENTION: "1000"
+      LOG_LEVEL: "info"
+
+    # Mount the .env file from the host into the container at runtime.
+    # This means changes to .env don't require a rebuild, just a restart.
+    # Comment this out if you want to use only the baked-in .env.
+    volumes:
+      - ./.env:/app/.env:ro # :ro = read-only mount
+
+    # Restart policy: restart the container if it exits with a non-zero code.
+    # "unless-stopped" means it also starts automatically on `docker compose up`
+    # after a machine reboot, but respects explicit `docker compose stop`.
+    restart: unless-stopped
+
+    # Healthcheck mirrors the Dockerfile HEALTHCHECK but adds a longer
+    # start-period for compose orchestration — gives the server time to bind
+    # before dependent services start.
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+    # Resource limits prevent a runaway broker from consuming all host memory.
+    # Tune these based on your expected load and retention settings.
+    deploy:
+      resources:
+        limits:
+          memory: 256M # adjust upward if MAX_MESSAGE_RETENTION is very large
+          cpus: "1.0"
+
+  # Runs a simple shell loop that publishes a message every 2 seconds.
+  # Useful for testing SSE/WebSocket subscribers without writing a client.
+  #
+  # Start with: docker compose --profile demo up
+  # Or add "demo" to the default profiles below to always start it.
+  demo-producer:
+    image: alpine:3.19
+    container_name: streamq-demo-producer
+    profiles:
+      - demo # only starts when --profile demo is passed
+
+    # Wait for the broker to be healthy before sending requests.
+    depends_on:
+      streamq:
+        condition: service_healthy
+
+    # Publish a message to the "demo" topic every 2 seconds.
+    # curl is not in alpine by default, we install it first.
+    # The payload is base64-encoded JSON: {"msg": "hello from demo producer"}
+    #
+    # Base64 of '{"msg":"hello"}' = eyJtc2ciOiJoZWxsbyJ9
+    command: >
+      sh -c "
+        apk add --no-cache curl &&
+        echo 'Demo producer starting...' &&
+        curl -sf -X POST http://streamq:8080/topics \
+          -H 'Content-Type: application/json' \
+          -d '{\"name\":\"demo\"}' || true &&
+        echo 'Topic created. Publishing messages every 2s...' &&
+        i=0 &&
+        while true; do
+          PAYLOAD=\$(echo -n \"{\\\"msg\\\":\\\"event-\$i\\\"}\" | base64 | tr -d '\\n') &&
+          curl -sf -X POST http://streamq:8080/topics/demo/publish \
+            -H 'Content-Type: application/json' \
+            -d \"{\\\"payload\\\":\\\"\\$PAYLOAD\\\"}\" > /dev/null &&
+          echo \"published event-\$i\" &&
+          i=\$((i+1)) &&
+          sleep 2
+        done
+      "
+
+    restart: unless-stopped
