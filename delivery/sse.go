@@ -27,6 +27,10 @@
 // In streamq we support both: use SSE for read-only consumers (dashboards,
 // log tails, analytics), WebSocket for consumers that need bidirectional
 // communication (future: explicit offset commits, flow control).
+//
+// v2 change: increments MessagesDeliveredTotal after every successful write
+// so the /metrics endpoint shows per-topic, per-protocol delivery throughput.
+// The protocol label is "sse".
 
 package delivery
 
@@ -38,7 +42,10 @@ import (
 	"time"
 
 	"github.com/GordenArcher/streamq/broker"
+	"github.com/GordenArcher/streamq/metrics"
 )
+
+const sseProtocol = "sse"
 
 // SSEEvent is what we write per message over the SSE stream.
 // Keeping it flat (not wrapping in another envelope) reduces bytes on the wire
@@ -55,8 +62,8 @@ type SSEEvent struct {
 //
 // Flow:
 //  1. Set SSE-required headers.
-//  2. Check for Last-Event-ID header (browser reconnect with offset hint).
-//  3. Subscribe to the topic (with optional replay from offset).
+//  2. Check Last-Event-ID for browser reconnect offset hint.
+//  3. Subscribe to the topic (with optional replay).
 //  4. Loop: read from subscriber channel → write SSE event → flush.
 //  5. On client disconnect (r.Context().Done()), unsubscribe and return.
 //
@@ -69,6 +76,7 @@ func ServeSSE(
 	w http.ResponseWriter,
 	r *http.Request,
 	b *broker.Broker,
+	m *metrics.Metrics,
 	topicName, subscriberID, groupID string,
 	fromOffset int64,
 ) {
@@ -101,12 +109,12 @@ func ServeSSE(
 	// not guaranteed by the interface. We check at runtime to fail clearly.
 	flusher, ok := w.(http.Flusher)
 	if !ok {
-		http.Error(w, "streaming not supported by this server", http.StatusInternalServerError)
+		http.Error(w, "streaming not supported", http.StatusInternalServerError)
 		return
 	}
 
 	// Subscribe to the topic. This returns a Subscriber with a channel we read from.
-	sub, err := b.Subscribe(topicName, subscriberID, groupID, fromOffset)
+	sub, err := b.Subscribe(topicName, subscriberID, groupID, sseProtocol, fromOffset)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("subscribe failed: %v", err), http.StatusBadRequest)
 		return
@@ -165,6 +173,13 @@ func ServeSSE(
 			//   <blank line>         ← signals end of event
 			fmt.Fprintf(w, "id: %d\ndata: %s\n\n", msg.Offset, data)
 			flusher.Flush()
+
+			// Record the delivery, happens after the write succeeds.
+			// If the write failed (client disconnected mid-write), we'd have
+			// returned already, so this count is accurate.
+			if m != nil {
+				m.MessagesDeliveredTotal.WithLabelValues(topicName, sseProtocol).Inc()
+			}
 
 			// Commit the offset for consumer group tracking.
 			// In v1 we commit immediately after sending (at-most-once delivery

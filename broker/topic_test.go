@@ -20,7 +20,7 @@ import (
 // newTestTopic creates a topic with a small retention for tests that
 // exercise eviction, and a larger one for fan-out tests.
 func newTestTopic(retention int) *Topic {
-	return NewTopic("test-topic", retention)
+	return NewTopic("test-topic", retention, nil)
 }
 
 // drain reads all messages currently buffered in a subscriber channel
@@ -45,7 +45,7 @@ func drain(ch <-chan Message, timeout time.Duration) []Message {
 // Subscribe returns a non-nil Subscriber with a readable channel.
 func TestSubscribe_ReturnsSubscriberWithChannel(t *testing.T) {
 	topic := newTestTopic(10)
-	sub, err := topic.Subscribe("sub-1", "", -1)
+	sub, err := topic.Subscribe("sub-1", "", "sse", -1)
 	if err != nil {
 		t.Fatalf("Subscribe: unexpected error: %v", err)
 	}
@@ -69,7 +69,7 @@ func TestSubscribe_ReplaysFillsChannelBeforeNewMessages(t *testing.T) {
 	}
 
 	// Subscribe from offset 0, should get all 3 historical messages.
-	sub, err := topic.Subscribe("sub-1", "", 0)
+	sub, err := topic.Subscribe("sub-1", "", "sse", 0)
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -95,7 +95,7 @@ func TestSubscribe_TailStartReceivesNoHistory(t *testing.T) {
 	topic.Publish(Message{Payload: []byte("older")})
 
 	// Subscribe from tail.
-	sub, err := topic.Subscribe("sub-1", "", -1)
+	sub, err := topic.Subscribe("sub-1", "", "sse", -1)
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -112,7 +112,7 @@ func TestSubscribe_TailStartReceivesNoHistory(t *testing.T) {
 // to stop their loops.
 func TestUnsubscribe_ClosesChannel(t *testing.T) {
 	topic := newTestTopic(10)
-	sub, _ := topic.Subscribe("sub-1", "", -1)
+	sub, _ := topic.Subscribe("sub-1", "", "sse", -1)
 
 	topic.Unsubscribe("sub-1")
 
@@ -141,9 +141,9 @@ func TestUnsubscribe_IdempotentOnUnknownID(t *testing.T) {
 func TestPublish_BroadcastsToAllUngroupedSubscribers(t *testing.T) {
 	topic := newTestTopic(10)
 
-	sub1, _ := topic.Subscribe("s1", "", -1)
-	sub2, _ := topic.Subscribe("s2", "", -1)
-	sub3, _ := topic.Subscribe("s3", "", -1)
+	sub1, _ := topic.Subscribe("s1", "", "sse", -1)
+	sub2, _ := topic.Subscribe("s2", "", "sse", -1)
+	sub3, _ := topic.Subscribe("s3", "", "sse", -1)
 
 	topic.Publish(Message{Payload: []byte("hello")})
 
@@ -162,9 +162,9 @@ func TestPublish_DeliveredToExactlyOneConsumerInGroup(t *testing.T) {
 	topic := newTestTopic(10)
 	const group = "workers"
 
-	sub1, _ := topic.Subscribe("s1", group, -1)
-	sub2, _ := topic.Subscribe("s2", group, -1)
-	sub3, _ := topic.Subscribe("s3", group, -1)
+	sub1, _ := topic.Subscribe("s1", group, "sse", -1)
+	sub2, _ := topic.Subscribe("s2", group, "sse", -1)
+	sub3, _ := topic.Subscribe("s3", group, "sse", -1)
 
 	// Publish 3 messages, each should go to exactly one subscriber.
 	for i := 0; i < 3; i++ {
@@ -198,11 +198,11 @@ func TestPublish_GroupAndUngroupedSubscribersCoexist(t *testing.T) {
 	topic := newTestTopic(10)
 
 	// One ungrouped (broadcast) subscriber.
-	broadcast, _ := topic.Subscribe("broadcast", "", -1)
+	broadcast, _ := topic.Subscribe("broadcast", "", "sse", -1)
 
 	// Two grouped subscribers.
-	worker1, _ := topic.Subscribe("w1", "workers", -1)
-	worker2, _ := topic.Subscribe("w2", "workers", -1)
+	worker1, _ := topic.Subscribe("w1", "workers", "sse", -1)
+	worker2, _ := topic.Subscribe("w2", "workers", "sse", -1)
 
 	topic.Publish(Message{Payload: []byte("event")})
 	time.Sleep(20 * time.Millisecond)
@@ -227,7 +227,7 @@ func TestPublish_GroupAndUngroupedSubscribersCoexist(t *testing.T) {
 // reliable replay.
 func TestPublish_AssignsIncreasingOffsets(t *testing.T) {
 	topic := newTestTopic(10)
-	sub, _ := topic.Subscribe("s", "", 0)
+	sub, _ := topic.Subscribe("s", "", "sse", 0)
 
 	const count = 5
 	for i := 0; i < count; i++ {
@@ -282,7 +282,7 @@ func TestPublish_ConcurrentPublishAndSubscribe(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			id := fmt.Sprintf("sub-%d", s)
-			sub, err := topic.Subscribe(id, "", -1)
+			sub, err := topic.Subscribe(id, "", "sse", -1)
 			if err != nil {
 				t.Errorf("Subscribe %s: %v", id, err)
 				return
@@ -301,8 +301,8 @@ func TestPublish_ConcurrentPublishAndSubscribe(t *testing.T) {
 func TestStats_ReturnsAccurateCount(t *testing.T) {
 	topic := newTestTopic(10)
 
-	topic.Subscribe("s1", "", -1)
-	topic.Subscribe("s2", "", -1)
+	topic.Subscribe("s1", "", "sse", -1)
+	topic.Subscribe("s2", "", "sse", -1)
 	topic.Publish(Message{Payload: []byte("a")})
 	topic.Publish(Message{Payload: []byte("b")})
 

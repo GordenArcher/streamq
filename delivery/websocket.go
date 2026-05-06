@@ -38,6 +38,7 @@ import (
 	"time"
 
 	"github.com/GordenArcher/streamq/broker"
+	"github.com/GordenArcher/streamq/metrics"
 	"github.com/gorilla/websocket"
 )
 
@@ -55,6 +56,8 @@ var wsUpgrader = websocket.Upgrader{
 	CheckOrigin: func(r *http.Request) bool { return true },
 }
 
+const wsProtocol = "ws"
+
 // WSMessage is the JSON structure written to the WebSocket for each event.
 // Mirrors SSEEvent for consistency, clients can use the same parsing code
 // regardless of which protocol they chose.
@@ -67,12 +70,18 @@ type WSMessage struct {
 }
 
 // ServeWebSocket handles the WebSocket upgrade and message delivery loop.
-// Parameters match ServeSSE for symmetry, the subscribe handler calls both
-// with the same arguments.
+//
+// Two-goroutine model:
+//   - Write pump: reads from sub.Ch, writes to WebSocket.
+//   - Read pump: reads from WebSocket (handles ping/pong; discards client msgs in v1).
+//
+// gorilla/websocket requires exactly one concurrent reader and one concurrent
+// writer, this model satisfies that constraint.
 func ServeWebSocket(
 	w http.ResponseWriter,
 	r *http.Request,
 	b *broker.Broker,
+	m *metrics.Metrics,
 	topicName, subscriberID, groupID string,
 	fromOffset int64,
 ) {
@@ -88,7 +97,7 @@ func ServeWebSocket(
 	defer conn.Close()
 
 	// Subscribe to the topic.
-	sub, err := b.Subscribe(topicName, subscriberID, groupID, fromOffset)
+	sub, err := b.Subscribe(topicName, subscriberID, groupID, wsProtocol, fromOffset)
 	if err != nil {
 		// Can't use http.Error after upgrade. Send a WebSocket close frame.
 		conn.WriteMessage(
@@ -131,7 +140,7 @@ func ServeWebSocket(
 
 				data, err := json.Marshal(wsMsg)
 				if err != nil {
-					fmt.Printf("ws: marshal failed for offset %d: %v\n", msg.Offset, err)
+					fmt.Printf("ws: marshal error at offset %d: %v\n", msg.Offset, err)
 					continue
 				}
 
@@ -140,6 +149,11 @@ func ServeWebSocket(
 				if err := conn.WriteMessage(websocket.TextMessage, data); err != nil {
 					// Client disconnected mid-write. Exit the pump.
 					return
+				}
+
+				// Record delivery after the write succeeds.
+				if m != nil {
+					m.MessagesDeliveredTotal.WithLabelValues(topicName, wsProtocol).Inc()
 				}
 
 				// Commit offset for consumer group tracking.

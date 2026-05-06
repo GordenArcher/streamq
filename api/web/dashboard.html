@@ -1,0 +1,1232 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="UTF-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <title>streamq</title>
+        <script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+        <script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+        <script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
+        <script src="https://cdnjs.cloudflare.com/ajax/libs/recharts/2.8.0/Recharts.min.js"></script>
+        <link rel="preconnect" href="https://fonts.googleapis.com" />
+        <link
+            href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@300;400;500&display=swap"
+            rel="stylesheet"
+        />
+        <style>
+            :root {
+                --bg: #0a0c0f;
+                --surface: #111419;
+                --border: #1e2330;
+                --border-hi: #2d3447;
+                --text: #c8d0e0;
+                --muted: #4a5168;
+                --accent: #00e5a0;
+                --accent-dim: #00e5a022;
+                --warn: #f5a623;
+                --danger: #ff4757;
+                --blue: #3d8ef8;
+            }
+            * {
+                box-sizing: border-box;
+                margin: 0;
+                padding: 0;
+            }
+            body {
+                background: var(--bg);
+                color: var(--text);
+                font-family: "IBM Plex Sans", sans-serif;
+                font-size: 13px;
+                min-height: 100vh;
+            }
+            body::before {
+                content: "";
+                position: fixed;
+                inset: 0;
+                background-image:
+                    linear-gradient(var(--border) 1px, transparent 1px),
+                    linear-gradient(90deg, var(--border) 1px, transparent 1px);
+                background-size: 40px 40px;
+                opacity: 0.3;
+                pointer-events: none;
+                z-index: 0;
+            }
+            #root {
+                position: relative;
+                z-index: 1;
+            }
+
+            .shell {
+                display: flex;
+                min-height: 100vh;
+            }
+            .sidebar {
+                width: 200px;
+                flex-shrink: 0;
+                border-right: 1px solid var(--border);
+                background: var(--surface);
+                display: flex;
+                flex-direction: column;
+                position: sticky;
+                top: 0;
+                height: 100vh;
+            }
+            .main {
+                flex: 1;
+                padding: 28px 32px;
+                overflow: auto;
+            }
+
+            .logo {
+                padding: 24px 20px 20px;
+                border-bottom: 1px solid var(--border);
+            }
+            .logo-mark {
+                font-family: "IBM Plex Mono", monospace;
+                font-size: 17px;
+                font-weight: 600;
+                color: var(--accent);
+                letter-spacing: -0.5px;
+            }
+            .logo-sub {
+                font-size: 10px;
+                color: var(--muted);
+                letter-spacing: 2px;
+                text-transform: uppercase;
+                margin-top: 3px;
+            }
+            .nav {
+                padding: 12px 10px;
+                flex: 1;
+            }
+            .nav-item {
+                display: flex;
+                align-items: center;
+                gap: 10px;
+                padding: 9px 10px;
+                border-radius: 6px;
+                cursor: pointer;
+                font-size: 12.5px;
+                color: var(--muted);
+                transition: all 0.15s;
+                margin-bottom: 2px;
+                border: none;
+                background: none;
+                width: 100%;
+                text-align: left;
+            }
+            .nav-item:hover {
+                color: var(--text);
+                background: var(--border);
+            }
+            .nav-item.active {
+                color: var(--accent);
+                background: var(--accent-dim);
+            }
+            .nav-icon {
+                font-size: 14px;
+                width: 18px;
+                text-align: center;
+            }
+            .sidebar-footer {
+                padding: 14px 20px;
+                border-top: 1px solid var(--border);
+            }
+            .status-dot {
+                display: inline-block;
+                width: 7px;
+                height: 7px;
+                border-radius: 50%;
+                background: var(--accent);
+                box-shadow: 0 0 6px var(--accent);
+                animation: pulse 2s infinite;
+                margin-right: 6px;
+            }
+            .status-dot.offline {
+                background: var(--danger);
+                box-shadow: 0 0 6px var(--danger);
+                animation: none;
+            }
+            @keyframes pulse {
+                0%,
+                100% {
+                    opacity: 1;
+                }
+                50% {
+                    opacity: 0.4;
+                }
+            }
+            .status-label {
+                font-size: 11px;
+                color: var(--muted);
+            }
+
+            .page-header {
+                display: flex;
+                align-items: baseline;
+                gap: 12px;
+                margin-bottom: 28px;
+            }
+            .page-title {
+                font-family: "IBM Plex Mono", monospace;
+                font-size: 20px;
+                font-weight: 600;
+                color: #fff;
+            }
+            .page-sub {
+                font-size: 12px;
+                color: var(--muted);
+            }
+
+            .stat-grid {
+                display: grid;
+                grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+                gap: 14px;
+                margin-bottom: 32px;
+            }
+            .stat-card {
+                background: var(--surface);
+                border: 1px solid var(--border);
+                border-radius: 8px;
+                padding: 18px 20px;
+                position: relative;
+                overflow: hidden;
+            }
+            .stat-card::before {
+                content: "";
+                position: absolute;
+                top: 0;
+                left: 0;
+                right: 0;
+                height: 2px;
+                background: var(--accent);
+                opacity: 0.6;
+            }
+            .stat-card.warn::before {
+                background: var(--warn);
+            }
+            .stat-card.danger::before {
+                background: var(--danger);
+            }
+            .stat-card.blue::before {
+                background: var(--blue);
+            }
+            .stat-label {
+                font-size: 10px;
+                color: var(--muted);
+                text-transform: uppercase;
+                letter-spacing: 1.2px;
+                margin-bottom: 8px;
+            }
+            .stat-value {
+                font-family: "IBM Plex Mono", monospace;
+                font-size: 26px;
+                font-weight: 600;
+                color: #fff;
+                line-height: 1;
+            }
+            .stat-delta {
+                font-size: 11px;
+                color: var(--muted);
+                margin-top: 6px;
+            }
+
+            .panel {
+                background: var(--surface);
+                border: 1px solid var(--border);
+                border-radius: 8px;
+                margin-bottom: 20px;
+                overflow: hidden;
+            }
+            .panel-header {
+                padding: 14px 20px;
+                border-bottom: 1px solid var(--border);
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+            }
+            .panel-title {
+                font-family: "IBM Plex Mono", monospace;
+                font-size: 12px;
+                font-weight: 500;
+                color: var(--text);
+                text-transform: uppercase;
+                letter-spacing: 1px;
+            }
+            .panel-badge {
+                font-family: "IBM Plex Mono", monospace;
+                font-size: 11px;
+                color: var(--muted);
+                background: var(--border);
+                padding: 2px 8px;
+                border-radius: 4px;
+            }
+            table {
+                width: 100%;
+                border-collapse: collapse;
+            }
+            th {
+                text-align: left;
+                padding: 10px 20px;
+                font-size: 10px;
+                font-weight: 500;
+                color: var(--muted);
+                text-transform: uppercase;
+                letter-spacing: 1px;
+                border-bottom: 1px solid var(--border);
+            }
+            td {
+                padding: 12px 20px;
+                border-bottom: 1px solid var(--border);
+                font-family: "IBM Plex Mono", monospace;
+                font-size: 12px;
+            }
+            tr:last-child td {
+                border-bottom: none;
+            }
+            tr:hover td {
+                background: var(--border);
+            }
+            .tag {
+                display: inline-block;
+                padding: 2px 8px;
+                border-radius: 3px;
+                font-size: 10px;
+                font-weight: 500;
+                text-transform: uppercase;
+                letter-spacing: 0.5px;
+            }
+            .tag-green {
+                background: #00e5a018;
+                color: var(--accent);
+                border: 1px solid #00e5a030;
+            }
+            .tag-blue {
+                background: #3d8ef818;
+                color: var(--blue);
+                border: 1px solid #3d8ef830;
+            }
+            .tag-warn {
+                background: #f5a62318;
+                color: var(--warn);
+                border: 1px solid #f5a62330;
+            }
+            .tag-red {
+                background: #ff475718;
+                color: var(--danger);
+                border: 1px solid #ff475730;
+            }
+
+            .chart-wrap {
+                padding: 16px 8px 8px;
+            }
+
+            .feed-wrap {
+                padding: 0;
+                max-height: 400px;
+                overflow-y: auto;
+            }
+            .feed-empty {
+                padding: 40px;
+                text-align: center;
+                color: var(--muted);
+                font-size: 12px;
+            }
+            .feed-msg {
+                padding: 10px 20px;
+                border-bottom: 1px solid var(--border);
+                display: grid;
+                grid-template-columns: 60px 1fr auto;
+                gap: 16px;
+                align-items: start;
+                animation: fadeIn 0.3s ease;
+            }
+            @keyframes fadeIn {
+                from {
+                    opacity: 0;
+                    transform: translateY(-4px);
+                }
+                to {
+                    opacity: 1;
+                }
+            }
+            .feed-offset {
+                font-family: "IBM Plex Mono", monospace;
+                font-size: 11px;
+                color: var(--accent);
+                font-weight: 500;
+            }
+            .feed-payload {
+                font-family: "IBM Plex Mono", monospace;
+                font-size: 11px;
+                color: var(--text);
+                word-break: break-all;
+                white-space: pre-wrap;
+            }
+            .feed-time {
+                font-size: 10px;
+                color: var(--muted);
+                white-space: nowrap;
+            }
+            .feed-controls {
+                padding: 12px 20px;
+                border-bottom: 1px solid var(--border);
+                display: flex;
+                gap: 10px;
+                align-items: center;
+            }
+            .select,
+            .input {
+                background: var(--bg);
+                border: 1px solid var(--border-hi);
+                color: var(--text);
+                padding: 6px 12px;
+                border-radius: 5px;
+                font-family: "IBM Plex Mono", monospace;
+                font-size: 12px;
+                outline: none;
+                transition: border-color 0.15s;
+            }
+            .select:focus,
+            .input:focus {
+                border-color: var(--accent);
+            }
+            .btn {
+                padding: 6px 14px;
+                border-radius: 5px;
+                font-family: "IBM Plex Mono", monospace;
+                font-size: 12px;
+                font-weight: 500;
+                cursor: pointer;
+                border: none;
+                transition: all 0.15s;
+            }
+            .btn-primary {
+                background: var(--accent);
+                color: #000;
+            }
+            .btn-primary:hover {
+                background: #00ffb3;
+            }
+            .btn-ghost {
+                background: transparent;
+                color: var(--muted);
+                border: 1px solid var(--border-hi);
+            }
+            .btn-ghost:hover {
+                color: var(--text);
+                border-color: var(--border-hi);
+                background: var(--border);
+            }
+            .btn-danger {
+                background: transparent;
+                color: var(--danger);
+                border: 1px solid #ff475740;
+            }
+            .btn-danger:hover {
+                background: #ff475718;
+            }
+
+            .refresh-info {
+                font-size: 10px;
+                color: var(--muted);
+            }
+
+            .empty {
+                padding: 40px;
+                text-align: center;
+                color: var(--muted);
+            }
+            .empty-icon {
+                font-size: 28px;
+                margin-bottom: 8px;
+            }
+
+            ::-webkit-scrollbar {
+                width: 4px;
+                height: 4px;
+            }
+            ::-webkit-scrollbar-track {
+                background: transparent;
+            }
+            ::-webkit-scrollbar-thumb {
+                background: var(--border-hi);
+                border-radius: 2px;
+            }
+        </style>
+    </head>
+    <body>
+        <div id="root"></div>
+        <script type="text/babel">
+            const { useState, useEffect, useRef, useCallback } = React;
+            const {
+                BarChart,
+                Bar,
+                XAxis,
+                YAxis,
+                Tooltip,
+                ResponsiveContainer,
+                Cell,
+            } = Recharts;
+
+            const BASE = window.location.origin;
+
+            async function apiFetch(path) {
+                const res = await fetch(BASE + path);
+                if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+                return res.json();
+            }
+
+            // Parse Prometheus text format into a map of metric_name{labels} → value
+            function parsePrometheus(text) {
+                const metrics = {};
+                for (const line of text.split("\n")) {
+                    if (line.startsWith("#") || !line.trim()) continue;
+                    const match = line.match(
+                        /^([a-z_]+)({[^}]*})?\s+([\d.e+\-]+)/,
+                    );
+                    if (!match) continue;
+                    const name = match[1];
+                    const labelStr = match[2] || "{}";
+                    const value = parseFloat(match[3]);
+                    if (!metrics[name]) metrics[name] = [];
+                    // Parse labels into an object
+                    const labels = {};
+                    for (const lm of labelStr.matchAll(/(\w+)="([^"]*)"/g)) {
+                        labels[lm[1]] = lm[2];
+                    }
+                    metrics[name].push({ labels, value });
+                }
+                return metrics;
+            }
+
+            async function fetchMetrics() {
+                const res = await fetch(BASE + "/metrics", {
+                    headers: { Accept: "text/plain" },
+                });
+                if (!res.ok) throw new Error("metrics fetch failed");
+                return parsePrometheus(await res.text());
+            }
+
+            const TABS = [
+                { id: "overview", icon: "▦", label: "Overview" },
+                { id: "topics", icon: "◈", label: "Topics" },
+                { id: "groups", icon: "◎", label: "Lag" },
+                { id: "live", icon: "◉", label: "Live Feed" },
+            ];
+
+            function Sidebar({ tab, setTab, online }) {
+                return (
+                    <div className="sidebar">
+                        <div className="logo">
+                            <div className="logo-mark">streamq</div>
+                            <div className="logo-sub">broker dashboard</div>
+                        </div>
+                        <nav className="nav">
+                            {TABS.map((t) => (
+                                <button
+                                    key={t.id}
+                                    className={`nav-item ${tab === t.id ? "active" : ""}`}
+                                    onClick={() => setTab(t.id)}
+                                >
+                                    <span className="nav-icon">{t.icon}</span>
+                                    {t.label}
+                                </button>
+                            ))}
+                        </nav>
+                        <div className="sidebar-footer">
+                            <span
+                                className={`status-dot ${online ? "" : "offline"}`}
+                            ></span>
+                            <span className="status-label">
+                                {online ? "broker online" : "unreachable"}
+                            </span>
+                        </div>
+                    </div>
+                );
+            }
+
+            function StatCard({ label, value, delta, accent }) {
+                return (
+                    <div className={`stat-card ${accent || ""}`}>
+                        <div className="stat-label">{label}</div>
+                        <div className="stat-value">{value ?? "—"}</div>
+                        {delta && <div className="stat-delta">{delta}</div>}
+                    </div>
+                );
+            }
+
+            // Overview tab
+
+            function Overview({ topics, prom }) {
+                const totalPublished =
+                    prom["streamq_messages_published_total"]?.reduce(
+                        (s, e) => s + e.value,
+                        0,
+                    ) ?? 0;
+                const totalDelivered =
+                    prom["streamq_messages_delivered_total"]?.reduce(
+                        (s, e) => s + e.value,
+                        0,
+                    ) ?? 0;
+                const totalDropped =
+                    prom["streamq_messages_dropped_total"]?.reduce(
+                        (s, e) => s + e.value,
+                        0,
+                    ) ?? 0;
+                const totalSubs =
+                    prom["streamq_active_subscribers"]?.reduce(
+                        (s, e) => s + e.value,
+                        0,
+                    ) ?? 0;
+                const goroutines = prom["go_goroutines"]?.[0]?.value ?? "—";
+                const heapMB = prom["go_memstats_heap_inuse_bytes"]?.[0]?.value
+                    ? (
+                          prom["go_memstats_heap_inuse_bytes"][0].value /
+                          1024 /
+                          1024
+                      ).toFixed(1) + " MB"
+                    : "—";
+
+                // Build publish rate chart data per topic
+                const pubByTopic = (
+                    prom["streamq_messages_published_total"] || []
+                ).map((e) => ({
+                    name: e.labels.topic,
+                    published: e.value,
+                    delivered: (prom["streamq_messages_delivered_total"] || [])
+                        .filter((d) => d.labels.topic === e.labels.topic)
+                        .reduce((s, d) => s + d.value, 0),
+                }));
+
+                return (
+                    <div>
+                        <div className="page-header">
+                            <div className="page-title">Overview</div>
+                            <div className="page-sub">
+                                {topics.length} topic
+                                {topics.length !== 1 ? "s" : ""} active
+                            </div>
+                        </div>
+
+                        <div className="stat-grid">
+                            <StatCard
+                                label="Topics"
+                                value={topics.length}
+                                accent=""
+                            />
+                            <StatCard
+                                label="Active Subs"
+                                value={totalSubs}
+                                accent="blue"
+                            />
+                            <StatCard
+                                label="Published Total"
+                                value={totalPublished.toLocaleString()}
+                                accent=""
+                            />
+                            <StatCard
+                                label="Delivered Total"
+                                value={totalDelivered.toLocaleString()}
+                                accent=""
+                            />
+                            <StatCard
+                                label="Dropped Total"
+                                value={totalDropped.toLocaleString()}
+                                accent={totalDropped > 0 ? "danger" : ""}
+                            />
+                            <StatCard
+                                label="Goroutines"
+                                value={goroutines}
+                                accent="blue"
+                            />
+                            <StatCard
+                                label="Heap In-Use"
+                                value={heapMB}
+                                accent=""
+                            />
+                        </div>
+
+                        {pubByTopic.length > 0 && (
+                            <div className="panel">
+                                <div className="panel-header">
+                                    <span className="panel-title">
+                                        Published vs Delivered — by topic
+                                    </span>
+                                </div>
+                                <div className="chart-wrap">
+                                    <ResponsiveContainer
+                                        width="100%"
+                                        height={200}
+                                    >
+                                        <BarChart data={pubByTopic} barGap={4}>
+                                            <XAxis
+                                                dataKey="name"
+                                                tick={{
+                                                    fill: "#4a5168",
+                                                    fontSize: 11,
+                                                    fontFamily: "IBM Plex Mono",
+                                                }}
+                                                axisLine={false}
+                                                tickLine={false}
+                                            />
+                                            <YAxis
+                                                tick={{
+                                                    fill: "#4a5168",
+                                                    fontSize: 11,
+                                                    fontFamily: "IBM Plex Mono",
+                                                }}
+                                                axisLine={false}
+                                                tickLine={false}
+                                            />
+                                            <Tooltip
+                                                contentStyle={{
+                                                    background: "#111419",
+                                                    border: "1px solid #1e2330",
+                                                    borderRadius: 6,
+                                                    fontFamily: "IBM Plex Mono",
+                                                    fontSize: 12,
+                                                }}
+                                                labelStyle={{
+                                                    color: "#c8d0e0",
+                                                }}
+                                                itemStyle={{ color: "#c8d0e0" }}
+                                            />
+                                            <Bar
+                                                dataKey="published"
+                                                fill="#00e5a0"
+                                                radius={[3, 3, 0, 0]}
+                                                name="Published"
+                                            />
+                                            <Bar
+                                                dataKey="delivered"
+                                                fill="#3d8ef8"
+                                                radius={[3, 3, 0, 0]}
+                                                name="Delivered"
+                                            />
+                                        </BarChart>
+                                    </ResponsiveContainer>
+                                </div>
+                            </div>
+                        )}
+                    </div>
+                );
+            }
+
+            // Topics tab
+
+            function Topics({ topics, prom, reload }) {
+                const subsByTopic = {};
+                (prom["streamq_active_subscribers"] || []).forEach((e) => {
+                    subsByTopic[e.labels.topic] =
+                        (subsByTopic[e.labels.topic] || 0) + e.value;
+                });
+
+                return (
+                    <div>
+                        <div className="page-header">
+                            <div className="page-title">Topics</div>
+                            <button
+                                className="btn btn-ghost"
+                                onClick={reload}
+                                style={{ marginLeft: "auto" }}
+                            >
+                                ↻ Refresh
+                            </button>
+                        </div>
+
+                        <div className="panel">
+                            <div className="panel-header">
+                                <span className="panel-title">All Topics</span>
+                                <span className="panel-badge">
+                                    {topics.length}
+                                </span>
+                            </div>
+                            {topics.length === 0 ? (
+                                <div className="empty">
+                                    <div className="empty-icon">◈</div>
+                                    <div>No topics yet</div>
+                                </div>
+                            ) : (
+                                <table>
+                                    <thead>
+                                        <tr>
+                                            <th>Name</th>
+                                            <th>Messages</th>
+                                            <th>Latest Offset</th>
+                                            <th>Subscribers</th>
+                                            <th>Status</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {topics.map((t) => (
+                                            <tr key={t.name}>
+                                                <td
+                                                    style={{
+                                                        color: "#fff",
+                                                        fontWeight: 500,
+                                                    }}
+                                                >
+                                                    {t.name}
+                                                </td>
+                                                <td>
+                                                    {t.message_count.toLocaleString()}
+                                                </td>
+                                                <td
+                                                    style={{
+                                                        color: "var(--accent)",
+                                                    }}
+                                                >
+                                                    {t.latest_offset >= 0
+                                                        ? t.latest_offset
+                                                        : "—"}
+                                                </td>
+                                                <td>
+                                                    {subsByTopic[t.name] || 0}
+                                                </td>
+                                                <td>
+                                                    <span
+                                                        className={`tag ${t.subscriber_count > 0 ? "tag-green" : "tag-blue"}`}
+                                                    >
+                                                        {t.subscriber_count > 0
+                                                            ? "active"
+                                                            : "idle"}
+                                                    </span>
+                                                </td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            )}
+                        </div>
+
+                        {/* Per-protocol subscriber breakdown */}
+                        {(prom["streamq_active_subscribers"] || []).length >
+                            0 && (
+                            <div className="panel">
+                                <div className="panel-header">
+                                    <span className="panel-title">
+                                        Subscriber Connections
+                                    </span>
+                                </div>
+                                <table>
+                                    <thead>
+                                        <tr>
+                                            <th>Topic</th>
+                                            <th>Protocol</th>
+                                            <th>Count</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {(
+                                            prom[
+                                                "streamq_active_subscribers"
+                                            ] || []
+                                        )
+                                            .filter((e) => e.value > 0)
+                                            .map((e, i) => (
+                                                <tr key={i}>
+                                                    <td>{e.labels.topic}</td>
+                                                    <td>
+                                                        <span
+                                                            className={`tag ${e.labels.protocol === "ws" ? "tag-blue" : "tag-green"}`}
+                                                        >
+                                                            {e.labels.protocol}
+                                                        </span>
+                                                    </td>
+                                                    <td>{e.value}</td>
+                                                </tr>
+                                            ))}
+                                    </tbody>
+                                </table>
+                            </div>
+                        )}
+                    </div>
+                );
+            }
+
+            // ── Lag tab ───────────────────────────────────────────────────────────────────
+
+            function LagView({ prom }) {
+                const lagData = (prom["streamq_consumer_group_lag"] || []).map(
+                    (e) => ({
+                        key: `${e.labels.topic} / ${e.labels.group}`,
+                        topic: e.labels.topic,
+                        group: e.labels.group,
+                        lag: e.value,
+                    }),
+                );
+
+                return (
+                    <div>
+                        <div className="page-header">
+                            <div className="page-title">Consumer Group Lag</div>
+                            <div className="page-sub">
+                                lag = latest_offset − committed_offset
+                            </div>
+                        </div>
+
+                        {lagData.length === 0 ? (
+                            <div className="panel">
+                                <div className="empty">
+                                    <div className="empty-icon">◎</div>
+                                    <div>No consumer groups yet</div>
+                                </div>
+                            </div>
+                        ) : (
+                            <>
+                                <div className="panel">
+                                    <div className="panel-header">
+                                        <span className="panel-title">
+                                            Lag by group
+                                        </span>
+                                    </div>
+                                    <div className="chart-wrap">
+                                        <ResponsiveContainer
+                                            width="100%"
+                                            height={220}
+                                        >
+                                            <BarChart
+                                                data={lagData}
+                                                layout="vertical"
+                                                barSize={16}
+                                            >
+                                                <XAxis
+                                                    type="number"
+                                                    tick={{
+                                                        fill: "#4a5168",
+                                                        fontSize: 11,
+                                                        fontFamily:
+                                                            "IBM Plex Mono",
+                                                    }}
+                                                    axisLine={false}
+                                                    tickLine={false}
+                                                />
+                                                <YAxis
+                                                    type="category"
+                                                    dataKey="key"
+                                                    width={160}
+                                                    tick={{
+                                                        fill: "#c8d0e0",
+                                                        fontSize: 11,
+                                                        fontFamily:
+                                                            "IBM Plex Mono",
+                                                    }}
+                                                    axisLine={false}
+                                                    tickLine={false}
+                                                />
+                                                <Tooltip
+                                                    contentStyle={{
+                                                        background: "#111419",
+                                                        border: "1px solid #1e2330",
+                                                        borderRadius: 6,
+                                                        fontFamily:
+                                                            "IBM Plex Mono",
+                                                        fontSize: 12,
+                                                    }}
+                                                    labelStyle={{
+                                                        color: "#c8d0e0",
+                                                    }}
+                                                />
+                                                <Bar
+                                                    dataKey="lag"
+                                                    name="Lag"
+                                                    radius={[0, 3, 3, 0]}
+                                                >
+                                                    {lagData.map((entry, i) => (
+                                                        <Cell
+                                                            key={i}
+                                                            fill={
+                                                                entry.lag === 0
+                                                                    ? "#00e5a0"
+                                                                    : entry.lag <
+                                                                        10
+                                                                      ? "#f5a623"
+                                                                      : "#ff4757"
+                                                            }
+                                                        />
+                                                    ))}
+                                                </Bar>
+                                            </BarChart>
+                                        </ResponsiveContainer>
+                                    </div>
+                                </div>
+
+                                <div className="panel">
+                                    <div className="panel-header">
+                                        <span className="panel-title">
+                                            Details
+                                        </span>
+                                    </div>
+                                    <table>
+                                        <thead>
+                                            <tr>
+                                                <th>Topic</th>
+                                                <th>Group</th>
+                                                <th>Lag</th>
+                                                <th>Health</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            {lagData.map((e, i) => (
+                                                <tr key={i}>
+                                                    <td>{e.topic}</td>
+                                                    <td
+                                                        style={{
+                                                            color: "var(--text)",
+                                                        }}
+                                                    >
+                                                        {e.group}
+                                                    </td>
+                                                    <td
+                                                        style={{
+                                                            color:
+                                                                e.lag === 0
+                                                                    ? "var(--accent)"
+                                                                    : e.lag < 10
+                                                                      ? "var(--warn)"
+                                                                      : "var(--danger)",
+                                                            fontWeight: 600,
+                                                        }}
+                                                    >
+                                                        {e.lag}
+                                                    </td>
+                                                    <td>
+                                                        <span
+                                                            className={`tag ${e.lag === 0 ? "tag-green" : e.lag < 10 ? "tag-warn" : "tag-red"}`}
+                                                        >
+                                                            {e.lag === 0
+                                                                ? "caught up"
+                                                                : e.lag < 10
+                                                                  ? "behind"
+                                                                  : "critical"}
+                                                        </span>
+                                                    </td>
+                                                </tr>
+                                            ))}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </>
+                        )}
+                    </div>
+                );
+            }
+
+            // ── Live Feed tab ─────────────────────────────────────────────────────────────
+
+            function LiveFeed({ topics }) {
+                const [selectedTopic, setSelectedTopic] = useState("");
+                const [messages, setMessages] = useState([]);
+                const [connected, setConnected] = useState(false);
+                const esRef = useRef(null);
+                const feedRef = useRef(null);
+
+                const connect = useCallback(() => {
+                    if (!selectedTopic) return;
+                    if (esRef.current) esRef.current.close();
+
+                    const es = new EventSource(
+                        `${BASE}/topics/${selectedTopic}/subscribe/sse`,
+                    );
+                    esRef.current = es;
+
+                    es.onopen = () => setConnected(true);
+                    es.onerror = () => setConnected(false);
+                    es.onmessage = (e) => {
+                        try {
+                            const msg = JSON.parse(e.data);
+                            // Decode base64 payload to readable string
+                            let payload = msg.payload;
+                            try {
+                                payload = atob(msg.payload);
+                            } catch {}
+                            setMessages((prev) =>
+                                [
+                                    {
+                                        ...msg,
+                                        displayPayload: payload,
+                                        receivedAt: new Date(),
+                                    },
+                                    ...prev,
+                                ].slice(0, 200),
+                            );
+                        } catch {}
+                    };
+                }, [selectedTopic]);
+
+                const disconnect = useCallback(() => {
+                    if (esRef.current) {
+                        esRef.current.close();
+                        esRef.current = null;
+                    }
+                    setConnected(false);
+                }, []);
+
+                useEffect(
+                    () => () => {
+                        if (esRef.current) esRef.current.close();
+                    },
+                    [],
+                );
+
+                // Auto-scroll to top on new messages
+                useEffect(() => {
+                    if (feedRef.current) feedRef.current.scrollTop = 0;
+                }, [messages.length]);
+
+                const fmt = (d) =>
+                    new Date(d).toLocaleTimeString("en", {
+                        hour12: false,
+                        hour: "2-digit",
+                        minute: "2-digit",
+                        second: "2-digit",
+                    });
+
+                return (
+                    <div>
+                        <div className="page-header">
+                            <div className="page-title">Live Feed</div>
+                            {connected && (
+                                <span
+                                    className="tag tag-green"
+                                    style={{ fontSize: 11 }}
+                                >
+                                    ● streaming
+                                </span>
+                            )}
+                        </div>
+
+                        <div className="panel">
+                            <div className="feed-controls">
+                                <select
+                                    className="select"
+                                    value={selectedTopic}
+                                    onChange={(e) =>
+                                        setSelectedTopic(e.target.value)
+                                    }
+                                >
+                                    <option value="">— select topic —</option>
+                                    {topics.map((t) => (
+                                        <option key={t.name} value={t.name}>
+                                            {t.name}
+                                        </option>
+                                    ))}
+                                </select>
+                                {!connected ? (
+                                    <button
+                                        className="btn btn-primary"
+                                        onClick={connect}
+                                        disabled={!selectedTopic}
+                                    >
+                                        Connect
+                                    </button>
+                                ) : (
+                                    <button
+                                        className="btn btn-danger"
+                                        onClick={disconnect}
+                                    >
+                                        Disconnect
+                                    </button>
+                                )}
+                                {messages.length > 0 && (
+                                    <button
+                                        className="btn btn-ghost"
+                                        onClick={() => setMessages([])}
+                                    >
+                                        Clear
+                                    </button>
+                                )}
+                                <span
+                                    style={{ marginLeft: "auto" }}
+                                    className="refresh-info"
+                                >
+                                    {messages.length} message
+                                    {messages.length !== 1 ? "s" : ""}
+                                </span>
+                            </div>
+
+                            <div className="feed-wrap" ref={feedRef}>
+                                {messages.length === 0 ? (
+                                    <div className="feed-empty">
+                                        {connected
+                                            ? "Waiting for messages..."
+                                            : "Select a topic and connect to start streaming"}
+                                    </div>
+                                ) : (
+                                    messages.map((m, i) => (
+                                        <div key={i} className="feed-msg">
+                                            <span className="feed-offset">
+                                                #{m.offset}
+                                            </span>
+                                            <span className="feed-payload">
+                                                {m.displayPayload}
+                                            </span>
+                                            <span className="feed-time">
+                                                {fmt(m.receivedAt)}
+                                            </span>
+                                        </div>
+                                    ))
+                                )}
+                            </div>
+                        </div>
+                    </div>
+                );
+            }
+
+            // ── Root app ──────────────────────────────────────────────────────────────────
+
+            function App() {
+                const [tab, setTab] = useState("overview");
+                const [topics, setTopics] = useState([]);
+                const [prom, setProm] = useState({});
+                const [online, setOnline] = useState(true);
+
+                const reload = useCallback(async () => {
+                    try {
+                        const [tRes, mData] = await Promise.all([
+                            apiFetch("/topics"),
+                            fetchMetrics(),
+                        ]);
+                        setTopics(tRes.data || []);
+                        setProm(mData);
+                        setOnline(true);
+                    } catch {
+                        setOnline(false);
+                    }
+                }, []);
+
+                // Poll every 3 seconds
+                useEffect(() => {
+                    reload();
+                    const id = setInterval(reload, 3000);
+                    return () => clearInterval(id);
+                }, [reload]);
+
+                return (
+                    <div className="shell">
+                        <Sidebar tab={tab} setTab={setTab} online={online} />
+                        <main className="main">
+                            {tab === "overview" && (
+                                <Overview topics={topics} prom={prom} />
+                            )}
+                            {tab === "topics" && (
+                                <Topics
+                                    topics={topics}
+                                    prom={prom}
+                                    reload={reload}
+                                />
+                            )}
+                            {tab === "groups" && <LagView prom={prom} />}
+                            {tab === "live" && <LiveFeed topics={topics} />}
+                        </main>
+                    </div>
+                );
+            }
+
+            ReactDOM.createRoot(document.getElementById("root")).render(
+                <App />,
+            );
+        </script>
+    </body>
+</html>

@@ -19,6 +19,10 @@
 // to complete before the process exits. This matters for long-lived SSE/WS
 // connections: without graceful shutdown, the OS kills the process while
 // subscribers are mid-stream, causing abrupt disconnects without close frames.
+//
+// v2 change: creates a Metrics instance at startup and injects it into both
+// the broker and the router. The single metrics instance is shared so all
+// instrumentation points write to the same registry that /metrics serves.
 
 package main
 
@@ -35,6 +39,7 @@ import (
 	"github.com/GordenArcher/streamq/api"
 	"github.com/GordenArcher/streamq/broker"
 	"github.com/GordenArcher/streamq/config"
+	"github.com/GordenArcher/streamq/metrics"
 )
 
 func main() {
@@ -58,11 +63,19 @@ func main() {
 	fmt.Printf("  max retention:    %d messages/topic\n", cfg.MaxMessageRetention)
 	fmt.Printf("  log level:        %s\n\n", cfg.LogLevel)
 
+	// Created before the broker so it can be injected into both.
+	// All Prometheus collectors are registered here at startup — if any
+	// registration fails (e.g. duplicate metric name), we panic immediately
+	// rather than silently serving incomplete metrics.
+	m := metrics.New()
+
 	// The broker is the single instance shared across all HTTP handlers.
 	// It's passed via dependency injection not stored as a global.
-	b := broker.NewBroker(cfg.MaxMessageRetention)
+	// Create the broker (metrics-aware)
+	b := broker.NewBroker(cfg.MaxMessageRetention, m)
 
-	router := api.NewRouter(b)
+	// Build the router (metrics-aware)
+	router := api.NewRouter(b, m)
 
 	server := &http.Server{
 		Addr:    ":" + cfg.ServerPort,
@@ -81,6 +94,8 @@ func main() {
 	serverErr := make(chan error, 1)
 	go func() {
 		fmt.Printf("listening on http://localhost:%s\n", cfg.ServerPort)
+		fmt.Printf("  metrics:   http://localhost:%s/metrics\n", cfg.ServerPort)
+		fmt.Printf("  dashboard: http://localhost:%s/dashboard\n\n", cfg.ServerPort)
 		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			serverErr <- err
 		}

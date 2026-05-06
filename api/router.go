@@ -13,6 +13,12 @@
 //   - Clear ownership: the router file shows you every handler and what it needs
 //   - Easy to extend: add a new dependency to a handler struct without touching
 //     unrelated handlers
+//
+// v2 additions:
+//   - GET /metrics  → Prometheus text exposition (scraped by Prometheus/Grafana)
+//   - GET /dashboard → serves the embedded single-file React dashboard
+//
+// All handlers receive both the broker and metrics via dependency injection.
 
 package api
 
@@ -20,19 +26,22 @@ import (
 	"net/http"
 
 	"github.com/GordenArcher/streamq/broker"
+	"github.com/GordenArcher/streamq/metrics"
 	"github.com/GordenArcher/streamq/middleware"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
 // NewRouter creates and returns an http.Handler with all routes registered.
 // b is the application's central broker, injected here so handlers can
 // access topics and subscribers without global variables.
-func NewRouter(b *broker.Broker) http.Handler {
+func NewRouter(b *broker.Broker, m *metrics.Metrics) http.Handler {
 	mux := http.NewServeMux()
 
 	// Instantiate handler structs, injecting the broker.
 	topicHandler := &TopicHandler{broker: b}
 	publishHandler := &PublishHandler{broker: b}
 	subscribeHandler := &SubscribeHandler{broker: b}
+	dashboardHandler := &DashboardHandler{broker: b}
 
 	// POST   /topics          → create a topic
 	// GET    /topics          → list all topics
@@ -55,6 +64,23 @@ func NewRouter(b *broker.Broker) http.Handler {
 	// remain open for as long as the subscriber is active.
 	mux.HandleFunc("GET /topics/{name}/subscribe/ws", subscribeHandler.WebSocket)
 	mux.HandleFunc("GET /topics/{name}/subscribe/sse", subscribeHandler.SSE)
+
+	// GET /metrics — Prometheus text format scraped by Prometheus server or
+	// Grafana agent. Uses promhttp.HandlerFor so we serve our custom registry,
+	// not the default global one (which would include unrelated metrics if
+	// other libraries register to it).
+	mux.Handle("GET /metrics", promhttp.HandlerFor(
+		m.Registry,
+		promhttp.HandlerOpts{
+			// EnableOpenMetrics: true produces OpenMetrics format when the
+			// scraper sends Accept: application/openmetrics-text.
+			// Prometheus 2.x and Grafana Cloud both support this.
+			EnableOpenMetrics: true,
+		},
+	))
+
+	// GET /dashboard, serves the embedded single-file React dashboard.
+	mux.HandleFunc("GET /dashboard", dashboardHandler.Serve)
 
 	// Health check, useful for Docker/load balancer probes.
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {

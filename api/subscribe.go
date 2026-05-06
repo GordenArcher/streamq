@@ -17,6 +17,8 @@
 //   from_offset=<int>    Replay from this absolute offset. Omit to start
 //                        from tail (live messages only). Pass 0 to get all
 //                        retained history.
+// v2 change: passes metrics instance to delivery handlers and protocol string
+// to broker.Subscribe for metrics labelling.
 
 package api
 
@@ -28,11 +30,13 @@ import (
 
 	"github.com/GordenArcher/streamq/broker"
 	"github.com/GordenArcher/streamq/delivery"
+	"github.com/GordenArcher/streamq/metrics"
 )
 
 // SubscribeHandler handles both WebSocket and SSE subscription routes.
 type SubscribeHandler struct {
-	broker *broker.Broker
+	broker  *broker.Broker
+	metrics *metrics.Metrics
 }
 
 // WebSocket handles GET /topics/{name}/subscribe/ws
@@ -52,7 +56,7 @@ func (h *SubscribeHandler) WebSocket(w http.ResponseWriter, r *http.Request) {
 
 	subscriberID := generateSubscriberID("ws", topicName)
 
-	delivery.ServeWebSocket(w, r, h.broker, topicName, subscriberID, groupID, fromOffset)
+	delivery.ServeWebSocket(w, r, h.broker, h.metrics, topicName, subscriberID, groupID, fromOffset)
 }
 
 // SSE handles GET /topics/{name}/subscribe/sse
@@ -62,15 +66,13 @@ func (h *SubscribeHandler) SSE(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-
 	if _, ok := h.broker.GetTopic(topicName); !ok {
 		writeError(w, http.StatusNotFound, "topic not found")
 		return
 	}
 
 	subscriberID := generateSubscriberID("sse", topicName)
-
-	delivery.ServeSSE(w, r, h.broker, topicName, subscriberID, groupID, fromOffset)
+	delivery.ServeSSE(w, r, h.broker, h.metrics, topicName, subscriberID, groupID, fromOffset)
 }
 
 // parseSubscribeParams extracts and validates shared query parameters for

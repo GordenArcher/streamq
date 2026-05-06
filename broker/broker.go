@@ -12,12 +12,26 @@
 //
 // The Broker is created once in main.go and passed to the router. It lives
 // for the lifetime of the process.
+//
+// v2 change: Broker now accepts *metrics.Metrics at construction and:
+//   - passes it to each new Topic (for drop/delivery/count instrumentation)
+//   - instruments Publish (MessagesPublishedTotal)
+//   - instruments CommitOffset (ConsumerGroupLag)
+//
+// Why is lag computed in CommitOffset?
+// Lag = latest_offset - committed_offset. The broker is the only place that
+// knows both values simultaneously, it owns the topic (latest offset) and
+// the group registry (committed offset). Computing lag here on every commit
+// keeps the gauge always up to date without a polling goroutine.
 
 package broker
 
 import (
 	"fmt"
 	"sync"
+	"time"
+
+	"github.com/GordenArcher/streamq/metrics"
 )
 
 // Broker manages the lifecycle of all topics and provides the publish/subscribe
@@ -33,6 +47,7 @@ type Broker struct {
 	// It's owned by the Broker (not individual Topics) because group offset
 	// state should survive a topic being recreated.
 	groups *ConsumerGroupRegistry
+	m      *metrics.Metrics
 
 	// maxRetention is passed to each new Topic at creation time.
 	maxRetention int
@@ -40,14 +55,15 @@ type Broker struct {
 
 // NewBroker creates a ready-to-use Broker with the given per-topic message
 // retention limit. Panics if maxRetention <= 0 (programming error).
-func NewBroker(maxRetention int) *Broker {
+// m may be nil, metrics calls are nil-guarded throughout.
+func NewBroker(maxRetention int, m *metrics.Metrics) *Broker {
 	if maxRetention <= 0 {
 		panic("broker: maxRetention must be > 0")
 	}
-
 	return &Broker{
 		topics:       make(map[string]*Topic),
 		groups:       NewConsumerGroupRegistry(),
+		m:            m,
 		maxRetention: maxRetention,
 	}
 }
@@ -68,7 +84,7 @@ func (b *Broker) CreateTopic(name string) error {
 		return fmt.Errorf("broker: topic %q already exists", name)
 	}
 
-	b.topics[name] = NewTopic(name, b.maxRetention)
+	b.topics[name] = NewTopic(name, b.maxRetention, b.m)
 	return nil
 }
 
@@ -96,6 +112,11 @@ func (b *Broker) DeleteTopic(name string) error {
 
 	for _, id := range ids {
 		topic.Unsubscribe(id)
+	}
+
+	// Clear the topic message count gauge, topic no longer exists.
+	if b.m != nil {
+		b.m.TopicMessageCount.DeleteLabelValues(name)
 	}
 
 	// Purge consumer group offsets for this topic.
@@ -138,10 +159,9 @@ func (b *Broker) Publish(topicName string, payload []byte) (int64, error) {
 	}
 
 	msg := Message{
-		Topic:   topicName,
-		Payload: payload,
-		// ID and Timestamp are set here, the broker is the authority on
-		// when a message was received, not the producer.
+		Topic:     topicName,
+		Payload:   payload,
+		Timestamp: time.Now().UTC(),
 	}
 
 	// Generate a simple unique ID. In production you'd use a UUID library;
@@ -152,13 +172,19 @@ func (b *Broker) Publish(topicName string, payload []byte) (int64, error) {
 		return 0, err
 	}
 
+	// Count every successful publish by topic.
+	// This counter is the primary throughput signal on the /metrics endpoint.
+	if b.m != nil {
+		b.m.MessagesPublishedTotal.WithLabelValues(topicName).Inc()
+	}
+
 	return offset, nil
 }
 
 // Subscribe registers a consumer on the named topic.
 // groupID can be empty for broadcast (no group) subscriptions.
 // fromOffset controls replay: pass -1 to start from the tail (live only).
-func (b *Broker) Subscribe(topicName, subscriberID, groupID string, fromOffset int64) (*Subscriber, error) {
+func (b *Broker) Subscribe(topicName, subscriberID, groupID, protocol string, fromOffset int64) (*Subscriber, error) {
 	topic, ok := b.GetTopic(topicName)
 	if !ok {
 		return nil, fmt.Errorf("broker: topic %q not found", topicName)
@@ -167,7 +193,7 @@ func (b *Broker) Subscribe(topicName, subscriberID, groupID string, fromOffset i
 	// If the subscriber is in a group and hasn't specified an explicit offset,
 	// use the group's committed offset so it picks up where the group left off.
 	// This is the core consumer group behaviour: a new instance of a group
-	// member doesn't restart from zero — it continues from the last commit.
+	// member doesn't restart from zero, it continues from the last commit.
 	if groupID != "" && fromOffset < 0 {
 		committed := b.groups.CommittedOffset(topicName, groupID)
 		if committed >= 0 {
@@ -176,16 +202,36 @@ func (b *Broker) Subscribe(topicName, subscriberID, groupID string, fromOffset i
 		}
 	}
 
-	return topic.Subscribe(subscriberID, groupID, fromOffset)
+	return topic.Subscribe(subscriberID, groupID, protocol, fromOffset)
 }
 
-// CommitOffset advances the consumer group's committed offset.
-// Called by delivery handlers after successfully sending a message.
+// CommitOffset advances the consumer group's committed offset and recalculates
+// the group's lag metric.
+//
+// Lag = latest_offset - committed_offset
+// A lag of 0 means the group is fully caught up.
+// A growing lag is the primary signal that consumers need scaling.
 func (b *Broker) CommitOffset(topicName, groupID string, offset int64) {
 	if groupID == "" {
-		return // ungrouped subscribers don't track offsets
+		return
 	}
 	b.groups.Commit(topicName, groupID, offset)
+
+	// Recalculate and set lag after every commit so the gauge stays current.
+	if b.m != nil {
+		topic, ok := b.GetTopic(topicName)
+		if ok {
+			latest := topic.log.LatestOffset()
+			committed := b.groups.CommittedOffset(topicName, groupID)
+			if latest >= 0 && committed >= 0 {
+				lag := float64(latest - committed)
+				if lag < 0 {
+					lag = 0
+				}
+				b.m.ConsumerGroupLag.WithLabelValues(topicName, groupID).Set(lag)
+			}
+		}
+	}
 }
 
 // Unsubscribe removes a subscriber from a topic.

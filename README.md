@@ -1,8 +1,8 @@
 # streamq
 
-A lightweight, in-memory message broker with real-time WebSocket and SSE delivery, built in Go.
+A lightweight, in-memory message broker with real-time WebSocket and SSE delivery, Prometheus metrics, and a live dashboard. Built in Go.
 
-Built as a learning project to deeply understand pub/sub internals, Go concurrency primitives, and streaming protocols — not as a Kafka replacement.
+Built as a learning project to deeply understand pub/sub internals, Go concurrency primitives, streaming protocols, and production observability patterns.
 
 ---
 
@@ -14,6 +14,8 @@ Built as a learning project to deeply understand pub/sub internals, Go concurren
 - **Consumer groups** — multiple consumers in a group split the message load (one message → one consumer); independent groups each get every message
 - **Replay** — reconnecting consumers can resume from any retained offset
 - **Retention** — configurable per-process message retention cap with ring-buffer eviction
+- **Metrics** — Prometheus-compatible `/metrics` endpoint with per-topic publish/delivery/drop counters, active subscriber gauges, consumer group lag, and Go runtime stats
+- **Dashboard** — embedded single-file React dashboard served at `/dashboard`; no build step, baked into the binary via `go:embed`
 
 ---
 
@@ -21,26 +23,29 @@ Built as a learning project to deeply understand pub/sub internals, Go concurren
 
 ```
                     ┌──────────────────────────────────────┐
-                    │              Broker                  │
-                    │                                      │
+                    │              Broker                   │
+                    │                                       │
   POST /publish ───►│  topic.Publish(msg)                  │
-                    │       │                              │
+                    │       │                               │
                     │       ├── append to MemoryLog        │
-                    │       │       (assigns offset)       │
-                    │       │                              │
-                    │       └── fan-out to subscribers     │
-                    │               │                      │
+                    │       │       (assigns offset)        │
+                    │       │                               │
+                    │       └── fan-out to subscribers      │
+                    │               │                       │
                     │     ┌─────────┴─────────┐            │
                     │     │                   │            │
-                    │  ungrouped           grouped         │
-                    │  (broadcast)      (round-robin       │
-                    │  → ALL subs       → ONE sub          │
-                    │                    per group)        │
+                    │  ungrouped           grouped          │
+                    │  (broadcast)      (round-robin        │
+                    │  → ALL subs       → ONE sub           │
+                    │                    per group)         │
                     └──────────────────────────────────────┘
                                │              │
                          WebSocket           SSE
                          delivery           delivery
                          goroutine          goroutine
+                               │              │
+                         metrics.Inc()   metrics.Inc()
+                    (MessagesDeliveredTotal, ActiveSubscribers)
 ```
 
 ### Package layout
@@ -48,11 +53,13 @@ Built as a learning project to deeply understand pub/sub internals, Go concurren
 | Package | Responsibility |
 |---------|---------------|
 | `config` | Load `.env` via godenv, validate at startup |
-| `broker` | Topic registry, publish, fan-out, consumer group state |
+| `broker` | Topic registry, publish, fan-out, consumer group state, metrics instrumentation |
 | `store` | Append-only in-memory log with offset tracking and ring-buffer eviction |
-| `delivery` | WebSocket and SSE long-lived connection handlers |
-| `api` | HTTP handlers, route registration, JSON envelope |
+| `delivery` | WebSocket and SSE long-lived connection handlers with delivery metrics |
+| `api` | HTTP handlers, route registration, JSON envelope, embedded dashboard |
+| `metrics` | Prometheus registry and all metric definitions |
 | `middleware` | Request logger |
+| `types` | Shared `Message` type (breaks broker↔store import cycle) |
 
 ---
 
@@ -63,8 +70,8 @@ Built as a learning project to deeply understand pub/sub internals, Go concurren
 Each subscriber is represented by a **buffered channel** (`chan Message`). When a message is published, the broker sends it into each subscriber's channel. The delivery goroutine (one per connection) is blocked in a `select` reading from that channel.
 
 This means:
-- The broker never waits for a slow network write, the channel buffer absorbs bursts
-- Closing a channel is the clean signal to a delivery goroutine to stop, no extra signalling mechanism needed
+- The broker never waits for a slow network write — the channel buffer absorbs bursts
+- Closing a channel is the clean signal to a delivery goroutine to stop — no extra signalling mechanism needed
 - The broker and delivery layer share zero mutable state
 
 ### Why SSE and WebSocket instead of just one?
@@ -74,25 +81,39 @@ This means:
 
 ### Why `net/http` stdlib instead of Gin?
 
-Go 1.22 added method-based routing and path parameters to `ServeMux`, which covers everything streamq needs. Using the stdlib means one fewer dependency and a deeper understanding of how middleware chains and handler registration actually work which every Go web framework builds on anyway.
+Go 1.22 added method-based routing and path parameters to `ServeMux`, which covers everything streamq needs. Using the stdlib means one fewer dependency and a deeper understanding of how middleware chains and handler registration actually work — which every Go web framework builds on anyway.
 
 ### Why base64-encoded payloads?
 
 `Message.Payload` is `[]byte`. When marshalled to JSON, Go automatically encodes `[]byte` as base64. This means:
 - Producers can send arbitrary binary data (Protobuf, images) through a JSON API
 - The broker never inspects or transforms payload bytes
-- A future binary protocol (WebSocket binary frames) can carry the same bytes without re-encoding
 
 ### Backpressure: drop vs block
 
 When a subscriber's channel buffer fills (slow consumer), the broker **drops the message for that subscriber** rather than blocking. This is an explicit tradeoff:
 
-- **Blocking** would make one slow consumer degrade the entire fan-out, all other subscribers would stop receiving until the slow one drains.
-- **Dropping** keeps the broker responsive. Slow subscribers are a consumer-side problem; the broker signals this via metrics (not yet implemented in v1).
+- **Blocking** would make one slow consumer degrade the entire fan-out — all other subscribers would stop receiving until the slow one drains.
+- **Dropping** keeps the broker responsive. Slow subscribers are a consumer-side problem; the broker signals this via the `streamq_messages_dropped_total` metric.
 
 ### Consumer group offsets: commit-only-forward
 
 `ConsumerGroupRegistry.Commit()` silently ignores commits that would lower the stored offset. A consumer could send a stale offset due to a bug or race; ignoring it prevents accidentally re-delivering messages that were already processed.
+
+### Why a custom Prometheus registry?
+
+Using `prometheus.NewRegistry()` instead of the default global registry means:
+- Tests can create isolated registries — no metric state bleeds between test runs
+- The `/metrics` endpoint only exposes what streamq explicitly registers
+- No accidental inclusion of third-party library metrics
+
+### Consumer group lag computation
+
+Lag is recomputed on every `CommitOffset` call: `lag = latest_offset − committed_offset`. The broker is the only place that has both values simultaneously — it owns the topic (latest offset) and the group registry (committed offset). This keeps the gauge accurate without a polling goroutine.
+
+### Embedded dashboard via `go:embed`
+
+`dashboard.html` is baked into the binary at compile time using `//go:embed`. The final Docker image has no external static files — the dashboard ships with the exact version of the broker that serves it. No web server config, no volume mounts.
 
 ---
 
@@ -121,7 +142,7 @@ docker compose --profile demo up --build
 
 ---
 
-## API reference
+## Endpoints
 
 ### Topics
 
@@ -132,13 +153,6 @@ docker compose --profile demo up --build
 | `GET` | `/topics/:name` | Get a single topic's stats |
 | `DELETE` | `/topics/:name` | Delete a topic, disconnect all subscribers |
 
-**Create a topic**
-```bash
-curl -X POST localhost:8080/topics \
-  -H 'Content-Type: application/json' \
-  -d '{"name": "payments"}'
-```
-
 ### Publishing
 
 | Method | Route | Description |
@@ -148,22 +162,11 @@ curl -X POST localhost:8080/topics \
 Payload must be base64-encoded. Returns the assigned offset.
 
 ```bash
-# Encode your payload first
 PAYLOAD=$(echo -n '{"amount":100,"currency":"GHS"}' | base64)
 
 curl -X POST localhost:8080/topics/payments/publish \
   -H 'Content-Type: application/json' \
   -d "{\"payload\": \"$PAYLOAD\"}"
-
-# Response
-{
-  "status": "success",
-  "data": {
-    "offset": 0,
-    "topic": "payments",
-    "timestamp": "2025-01-01T00:00:00Z"
-  }
-}
 ```
 
 ### Subscribing
@@ -180,34 +183,28 @@ curl -X POST localhost:8080/topics/payments/publish \
 | `group` | _(none)_ | Consumer group ID. Omit for broadcast. |
 | `from_offset` | _(tail)_ | Replay from this absolute offset. Pass `0` for full history. |
 
-**SSE — browser or curl**
-```bash
-# Subscribe from tail (live messages only)
-curl -N localhost:8080/topics/payments/subscribe/sse
+### Observability
 
-# Subscribe from beginning of retained history
-curl -N "localhost:8080/topics/payments/subscribe/sse?from_offset=0"
+| Route | Description |
+|-------|-------------|
+| `GET /metrics` | Prometheus text exposition — scrape with Prometheus or Grafana Agent |
+| `GET /dashboard` | Embedded React dashboard |
+| `GET /health` | Health check for Docker/load balancer probes |
 
-# Subscribe as part of a consumer group
-curl -N "localhost:8080/topics/payments/subscribe/sse?group=billing&from_offset=0"
-```
+---
 
-**SSE event format**
-```
-id: 42
-data: {"id":"42","offset":42,"topic":"payments","payload":"eyJhbW91bnQiOjEwMH0=","timestamp":"..."}
+## Metrics reference
 
-```
+| Metric | Type | Labels | Description |
+|--------|------|--------|-------------|
+| `streamq_messages_published_total` | Counter | `topic` | Messages successfully published |
+| `streamq_messages_delivered_total` | Counter | `topic`, `protocol` | Messages written to subscriber connections |
+| `streamq_messages_dropped_total` | Counter | `topic` | Messages dropped due to slow consumer (full buffer) |
+| `streamq_active_subscribers` | Gauge | `topic`, `protocol` | Current live connections |
+| `streamq_consumer_group_lag` | Gauge | `topic`, `group` | Messages a group is behind the latest offset |
+| `streamq_topic_message_count` | Gauge | `topic` | Retained messages per topic |
 
-**WebSocket — wscat**
-```bash
-npm install -g wscat
-
-# Connect
-wscat -c "ws://localhost:8080/topics/payments/subscribe/ws?group=billing"
-
-# Messages arrive as JSON frames — same structure as SSE data field
-```
+Plus standard Go runtime metrics: `go_goroutines`, `go_memstats_heap_inuse_bytes`, GC stats, etc.
 
 ---
 
@@ -222,16 +219,12 @@ go test ./... -race
 
 # Verbose output
 go test ./... -race -v
-
-# Specific package
-go test ./store/... -race -v
-go test ./broker/... -race -v
 ```
 
 ### What's tested
 
-| Package | Test coverage |
-|---------|--------------|
+| Package | Coverage |
+|---------|----------|
 | `store` | Sequential offsets, ring-buffer eviction, offset accounting after eviction, Since() edge cases, concurrent reads/writes |
 | `broker/topic` | Subscribe replay, tail start, Unsubscribe channel close, broadcast fan-out, consumer group delivery, group + ungrouped coexistence, concurrent publish/subscribe |
 | `broker/consumer_group` | Unknown group sentinel, commit/read, monotonic advance, topic isolation, PurgeTopic, concurrent access |
@@ -252,12 +245,15 @@ All config is loaded from `.env` via [godenv](https://github.com/GordenArcher/go
 
 ## Roadmap
 
-- [ ] Disk-backed message log (WAL / BoltDB)
+- [x] In-memory message log with offset replay
+- [x] WebSocket + SSE delivery
+- [x] Consumer groups with round-robin delivery
+- [x] Prometheus metrics + `/metrics` endpoint
+- [x] Embedded React dashboard (`/dashboard`)
+- [ ] Disk-backed message log (WAL)
 - [ ] Explicit consumer acknowledgements over WebSocket
-- [ ] Per-topic retention policies (TTL-based, not just count-based)
-- [ ] Prometheus metrics endpoint (`/metrics`)
+- [ ] Per-topic retention policies (TTL-based)
 - [ ] Partitions + parallel consumer groups
-- [ ] Go SDK, Python SDK, JavaScript SDK
 
 ---
 
@@ -265,4 +261,5 @@ All config is loaded from `.env` via [godenv](https://github.com/GordenArcher/go
 
 - [Go 1.22](https://go.dev) — stdlib `net/http` for routing
 - [gorilla/websocket](https://github.com/gorilla/websocket) — WebSocket upgrade and framing
+- [prometheus/client_golang](https://github.com/prometheus/client_golang) — Prometheus metrics
 - [godenv](https://github.com/GordenArcher/godenv) — zero-dependency env loader

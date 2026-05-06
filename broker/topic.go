@@ -28,6 +28,15 @@
 // the entire fan-out. This is an explicit tradeoff: we prefer availability
 // (the broker keeps running) over guaranteed delivery to slow consumers.
 // A production system would track dropped messages as a metric.
+//
+// v2 change: Topic now holds a *metrics.Metrics reference so it can
+// instrument fan-out drops and message counts directly at the point where
+// those events occur. This is the right place because Topic is where
+// sendToSubscriber and Publish live, the broker would have to reach back
+// into topic internals to observe these otherwise.
+//
+// Nil-safe metrics: all metric calls are guarded by `if t.m != nil` so
+// topics created in tests without a metrics instance continue to work.
 
 package broker
 
@@ -35,6 +44,7 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/GordenArcher/streamq/metrics"
 	"github.com/GordenArcher/streamq/store"
 )
 
@@ -52,6 +62,10 @@ type Subscriber struct {
 	// Empty string means "no group", the subscriber receives all messages
 	// (broadcast mode).
 	GroupID string
+
+	// Protocol is "ws" or "sse", stored so metrics can label by protocol
+	// without the topic needing to know about delivery layer internals.
+	Protocol string
 
 	// Ch is the buffered channel the delivery handler reads from.
 	// The broker writes messages here; the delivery handler sends them to
@@ -76,20 +90,26 @@ type Topic struct {
 	// message (round-robin load balancing within a group).
 	// map[groupID][]subscriberID, the slice is rotated on each delivery.
 	groupCursors map[string][]string
+
+	// m is the shared metrics instance injected at creation time.
+	// May be nil in tests, all metric calls are nil-guarded.
+	m *metrics.Metrics
 }
 
 // NewTopic creates an empty topic with the given retention limit.
-func NewTopic(name string, maxRetention int) *Topic {
+func NewTopic(name string, maxRetention int, m *metrics.Metrics) *Topic {
 	return &Topic{
 		Name:         name,
 		log:          store.NewMemoryLog(maxRetention),
 		subscribers:  make(map[string]*Subscriber),
 		groupCursors: make(map[string][]string),
+		m:            m,
 	}
 }
 
 // Subscribe registers a new subscriber on this topic and returns the
 // Subscriber struct (which contains the channel the caller should read from).
+// protocol should be "ws" or "sse", used for metrics labelling.
 //
 // fromOffset controls replay behaviour:
 //   - fromOffset >= 0: replay all retained messages from that offset first,
@@ -99,11 +119,12 @@ func NewTopic(name string, maxRetention int) *Topic {
 // The replay is done synchronously here by writing historical messages into
 // the channel before the delivery handler starts. This guarantees ordering:
 // history always arrives before live messages.
-func (t *Topic) Subscribe(id, groupID string, fromOffset int64) (*Subscriber, error) {
+func (t *Topic) Subscribe(id, groupID, protocol string, fromOffset int64) (*Subscriber, error) {
 	sub := &Subscriber{
-		ID:      id,
-		GroupID: groupID,
-		Ch:      make(chan Message, subscriberBufferSize),
+		ID:       id,
+		GroupID:  groupID,
+		Protocol: protocol,
+		Ch:       make(chan Message, subscriberBufferSize),
 	}
 
 	// If fromOffset is specified, load historical messages and pre-fill the
@@ -123,8 +144,9 @@ func (t *Topic) Subscribe(id, groupID string, fromOffset int64) (*Subscriber, er
 			select {
 			case sub.Ch <- msg:
 			default:
-				// Buffer full, skip this historical message.
-				// In a production system you'd emit a metric here.
+				// Buffer full during replay drop silently.
+				// Not counted as a slow-consumer drop because the subscriber
+				// is not live yet; this is a startup/replay edge case.
 			}
 		}
 	}
@@ -137,6 +159,11 @@ func (t *Topic) Subscribe(id, groupID string, fromOffset int64) (*Subscriber, er
 	// Register in the group cursor if this subscriber belongs to a group.
 	if groupID != "" {
 		t.groupCursors[groupID] = append(t.groupCursors[groupID], id)
+	}
+
+	// Increment active subscriber gauge for this topic+protocol pair.
+	if t.m != nil {
+		t.m.ActiveSubscribers.WithLabelValues(t.Name, protocol).Inc()
 	}
 
 	return sub, nil
@@ -176,6 +203,13 @@ func (t *Topic) Unsubscribe(subscriberID string) {
 	// that it should stop. The for-range loop in websocket.go / sse.go will
 	// exit cleanly when the channel is closed.
 	close(sub.Ch)
+
+	// Decrement, this specific connection is gone.
+	// Using Dec() (not Set()) because other subscribers on the same
+	// topic+protocol may still be active.
+	if t.m != nil {
+		t.m.ActiveSubscribers.WithLabelValues(t.Name, sub.Protocol).Dec()
+	}
 }
 
 // Publish appends a message to the log and fans it out to all active
@@ -192,6 +226,11 @@ func (t *Topic) Publish(msg Message) (int64, error) {
 		return 0, fmt.Errorf("topic %q: log append failed: %w", t.Name, err)
 	}
 	msg.Offset = offset
+
+	// Keep the retained-message-count gauge in sync after every append.
+	if t.m != nil {
+		t.m.TopicMessageCount.WithLabelValues(t.Name).Set(float64(t.log.Len()))
+	}
 
 	t.mu.RLock()
 	defer t.mu.RUnlock()
@@ -255,9 +294,11 @@ func (t *Topic) sendToSubscriber(sub *Subscriber, msg Message) {
 	case sub.Ch <- msg:
 		// Delivered successfully.
 	default:
-		// Channel buffer full, subscriber is too slow. Drop and move on.
-		// A production system would increment a "dropped_messages" counter
-		// here and potentially disconnect the slow subscriber after N drops.
+		// Slow consumer buffer full. Drop and record.
+		// Rising drop counts on /metrics mean consumers need scaling.
+		if t.m != nil {
+			t.m.MessagesDroppedTotal.WithLabelValues(t.Name).Inc()
+		}
 	}
 }
 
