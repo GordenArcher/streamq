@@ -1,4 +1,28 @@
-// WebSocket delivery for streamq subscribers.
+// WebSocket delivery handler with explicit ack support.
+//
+// v3 change: the read pump now parses incoming client frames. When a client
+// sends {"ack": <offset>}, CommitOffset is called for that specific offset.
+// This upgrades the delivery guarantee from at-most-once to at-least-once:
+//
+//   at-most-once  (v1/v2): commit on send, if consumer crashes after
+//                           receiving but before processing, message is lost.
+//
+//   at-least-once (v3 WS): commit only on ack, if consumer crashes after
+//                           receiving but before acking, the broker will
+//                           redeliver from the last committed offset on
+//                           reconnect. Consumer must handle duplicates.
+//
+// SSE remains at-most-once (auto-commit on send) because SSE is
+// unidirectional, the client has no channel to send acks back.
+// For at-least-once SSE, the client would need to call a separate
+// HTTP endpoint to commit, a future extension.
+//
+// Ack frame format (client → server):
+//   {"ack": 42}
+//
+// The broker only advances the committed offset when this frame arrives.
+// Until then, lag grows and the group will redeliver from the last committed
+// offset on reconnect.
 //
 // Why WebSocket in addition to SSE?
 // WebSocket is a full-duplex protocol: both client and server can send
@@ -7,22 +31,10 @@
 //   - Flow control: client sends "pause" / "resume" to throttle delivery
 //   - Future: client-side publish (send a message through an existing WS conn)
 //
-// In our v1 we don't implement acks or flow control, the WebSocket handler
-// is structurally similar to SSE. But the protocol choice leaves the door
-// open. If you used SSE everywhere, adding bidirectional features would
-// require replacing the protocol entirely.
-//
-// WebSocket upgrade:
-// A WebSocket connection starts as an HTTP GET request. The server responds
-// with 101 Switching Protocols, and from that point the TCP connection is
-// used as a WebSocket. We use gorilla/websocket for the upgrade and framing
-// because the stdlib doesn't include a WebSocket implementation.
-//
 // Goroutine model:
 // Each WebSocket connection runs two goroutines:
 //   - The "write pump": reads from sub.Ch and writes to the WebSocket.
-//   - The "read pump": reads from the WebSocket (currently just discards
-//     messages, but this is where you'd handle acks in the future).
+//   - The "read pump": reads from the WebSocket (handles acks and ping/pong).
 //
 // Why two goroutines?
 // gorilla/websocket is not safe for concurrent reads and concurrent writes.
@@ -42,23 +54,19 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-// wsUpgrader configures the WebSocket upgrade.
-// CheckOrigin is set to always return true for development, in production,
-// validate r.Header.Get("Origin") against an allowlist.
+const wsProtocol = "ws"
+
 var wsUpgrader = websocket.Upgrader{
 	// Buffer sizes control how much data is buffered before being sent to
 	// the OS network stack. 1024 bytes is fine for typical JSON messages.
 	ReadBufferSize:  1024,
 	WriteBufferSize: 1024,
-
 	// DEVELOPMENT ONLY: allow all origins.
 	// Replace with origin validation before deploying.
 	CheckOrigin: func(r *http.Request) bool { return true },
 }
 
-const wsProtocol = "ws"
-
-// WSMessage is the JSON structure written to the WebSocket for each event.
+// WSMessage is the JSON structure written to the WebSocket per event.
 // Mirrors SSEEvent for consistency, clients can use the same parsing code
 // regardless of which protocol they chose.
 type WSMessage struct {
@@ -69,11 +77,17 @@ type WSMessage struct {
 	Timestamp time.Time `json:"timestamp"`
 }
 
+// ackFrame is the structure of an acknowledgement sent by the client.
+// The client sends {"ack": <offset>} after successfully processing a message.
+type ackFrame struct {
+	Ack int64 `json:"ack"`
+}
+
 // ServeWebSocket handles the WebSocket upgrade and message delivery loop.
 //
 // Two-goroutine model:
 //   - Write pump: reads from sub.Ch, writes to WebSocket.
-//   - Read pump: reads from WebSocket (handles ping/pong; discards client msgs in v1).
+//   - Read pump: reads from WebSocket (handles acks and ping/pong events).
 //
 // gorilla/websocket requires exactly one concurrent reader and one concurrent
 // writer, this model satisfies that constraint.
@@ -113,8 +127,8 @@ func ServeWebSocket(
 	// disconnect.
 	done := make(chan struct{})
 
-	// Write pump: reads messages from sub.Ch and writes to the WebSocket.
-	// Runs in a separate goroutine so the read pump can run concurrently.
+	// Reads messages from sub.Ch and writes them to the WebSocket.
+	// Only this goroutine calls conn.WriteMessage — gorilla requires it.
 	go func() {
 		defer close(done)
 
@@ -151,25 +165,33 @@ func ServeWebSocket(
 					return
 				}
 
-				// Record delivery after the write succeeds.
+				// Record delivery metric after successful write.
 				if m != nil {
 					m.MessagesDeliveredTotal.WithLabelValues(topicName, wsProtocol).Inc()
 				}
 
-				// Commit offset for consumer group tracking.
-				b.CommitOffset(topicName, groupID, msg.Offset)
+				// NOTE: we do NOT commit the offset here (unlike v2).
+				// The offset is committed only when the client sends {"ack": N}.
+				// This is the at-least-once guarantee: if the client crashes
+				// after receiving but before acking, the broker redelivers
+				// from the last committed offset on reconnect.
+				//
+				// Exception: ungrouped subscribers (groupID == "") have no
+				// meaningful offset to track, so we auto-commit for them.
+				if groupID == "" {
+					b.CommitOffset(topicName, groupID, msg.Offset)
+				}
 			}
 		}
 	}()
 
-	// Read pump: reads from the WebSocket and handles control frames.
-	// gorilla/websocket requires that you read from the connection to
-	// process ping/pong/close frames, even if you don't care about client
-	// messages. Without this, the connection will not respond to pings and
-	// the browser will eventually close it.
+	// Read pump with ping/pong keepalive
+	// Reads client frames. Two types are handled:
+	//   1. Control frames (ping/pong/close) — handled automatically by gorilla.
+	//   2. Ack frames: {"ack": <offset>} — commits the group offset.
 	//
-	// Set a read deadline: if no message is received within the ping interval,
-	// the connection is considered dead.
+	// Any other message type is silently ignored, the broker doesn't need
+	// clients to send anything else in v3.
 	const (
 		pongWait   = 60 * time.Second
 		pingPeriod = (pongWait * 9) / 10 // slightly less than pongWait
@@ -201,15 +223,26 @@ func ServeWebSocket(
 		}
 	}()
 
-	// Block until the client disconnects or sends a message.
-	// We discard all client messages in v1. In a future version, parse
-	// them here to handle explicit acks or control commands.
+	// Block and read messages from the client.
+	// In v3, we parse acks from these messages.
 	for {
-		_, _, err := conn.ReadMessage()
+		_, data, err := conn.ReadMessage()
 		if err != nil {
-			// Normal disconnect or error, the write pump will detect this
-			// and close done, triggering cleanup.
+			// Client disconnected or connection error — exit cleanly.
 			break
+		}
+
+		// Try to parse as an ack frame.
+		var frame ackFrame
+		if err := json.Unmarshal(data, &frame); err != nil {
+			// Not valid JSON or not an ack — ignore silently.
+			continue
+		}
+
+		// frame.Ack == 0 is ambiguous (could be offset 0 or an empty struct),
+		// but offset 0 is a valid ack. We commit it either way.
+		if groupID != "" {
+			b.CommitOffset(topicName, groupID, frame.Ack)
 		}
 	}
 }

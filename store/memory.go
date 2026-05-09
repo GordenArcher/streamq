@@ -8,7 +8,7 @@
 // logic. The broker talks to a Store interface, not a concrete type.
 //
 // Why append-only?
-// Real Kafka topics are immutable logs, you only ever append. This makes
+// Real Kafka topics are immutable logs — you only ever append. This makes
 // offset-based replay trivial: message at offset N is always log[N]. If you
 // allowed deletion or mutation, offsets would become unreliable and you'd
 // need a more complex indexing scheme.
@@ -18,7 +18,7 @@
 // server. We implement a soft cap (MaxRetention): once the log exceeds that
 // size, we evict the oldest messages. The key insight is that we keep a
 // baseOffset counter so that even after eviction, message offsets remain
-// globally correct, a message at absolute offset 1500 is still offset 1500
+// globally correct — a message at absolute offset 1500 is still offset 1500
 // even if the in-memory log only holds offsets 1000–1999.
 
 package store
@@ -147,3 +147,16 @@ func (l *MemoryLog) LatestOffset() int64 {
 	}
 	return l.messages[len(l.messages)-1].Offset
 }
+
+// Close is a no-op for MemoryLog, there are no file handles or background
+// goroutines to clean up. Exists to satisfy the Store interface so MemoryLog
+// and WALStore are interchangeable.
+func (l *MemoryLog) Close() error {
+	return nil
+}
+
+// compile-time assertion: MemoryLog must implement Store.
+// If the interface changes and MemoryLog falls out of sync, this line
+// produces a clear compile error pointing here rather than a confusing
+// "does not implement" error deep in broker code.
+var _ Store = (*MemoryLog)(nil)

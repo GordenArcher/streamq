@@ -11,6 +11,8 @@
 // Why godenv?
 // It's a zero-dependency env loader built by the same author as this project.
 // Using it here is also a natural integration test for the library itself.
+//
+// v3 additions: STORAGE_MODE, WAL_DIR, WAL_SEGMENT_SIZE, WAL_MAX_SEGMENTS.
 
 package config
 
@@ -19,6 +21,19 @@ import (
 	"strconv"
 
 	"github.com/GordenArcher/godenv"
+)
+
+// StorageMode controls which Store implementation the broker uses.
+type StorageMode string
+
+const (
+	// StorageModeMemory uses the in-memory ring-buffer store.
+	// Fast, zero disk I/O, data lost on restart.
+	StorageModeMemory StorageMode = "memory"
+
+	// StorageModeWAL uses the disk-backed write-ahead log store.
+	// Survives restarts, bounded disk usage via segment rotation.
+	StorageModeWAL StorageMode = "wal"
 )
 
 // Config holds all runtime configuration values for the server.
@@ -30,10 +45,32 @@ type Config struct {
 
 	// MaxMessageRetention is the maximum number of messages stored per topic
 	// before old messages start getting evicted. Controls memory usage.
+	// For WAL mode, this maps to MaxSegments × SegmentSize.
 	MaxMessageRetention int
 
 	// LogLevel controls verbosity: "debug", "info", "warn", "error".
 	LogLevel string
+
+	// StorageMode selects the storage backend: "memory" or "wal".
+	// Defaults to "memory" so existing deployments are unaffected.
+	StorageMode StorageMode
+
+	// WALDir is the root directory for WAL segment files.
+	// Each topic gets its own subdirectory: <WALDir>/<topic-name>/
+	// Only used when StorageMode == "wal".
+	WALDir string
+
+	// WALSegmentSize is the byte threshold at which the active segment
+	// is rotated. Default: 67108864 (64MB).
+	// Smaller values = more frequent rotation = more files but faster recovery.
+	// Only used when StorageMode == "wal".
+	WALSegmentSize int64
+
+	// WALMaxSegments is the maximum number of segments to retain per topic.
+	// Older segments are deleted on rotation. Default: 10.
+	// Controls disk usage: max disk per topic ≈ WALSegmentSize * WALMaxSegments.
+	// Only used when StorageMode == "wal".
+	WALMaxSegments int
 }
 
 // Load reads .env via godenv, maps values into a Config struct, and
@@ -68,9 +105,40 @@ func Load() (*Config, error) {
 
 	logLevel := godenv.Get("LOG_LEVEL", "info")
 
+	storageModeStr := godenv.Get("STORAGE_MODE", "memory")
+	storageMode := StorageMode(storageModeStr)
+	if storageMode != StorageModeMemory && storageMode != StorageModeWAL {
+		return nil, fmt.Errorf("config: STORAGE_MODE must be \"memory\" or \"wal\", got %q", storageModeStr)
+	}
+
+	// WAL config (only validated when mode is wal, but we load defaults regardless)
+	walDir := godenv.Get("WAL_DIR", "./data")
+
+	walSegmentSizeStr := godenv.Get("WAL_SEGMENT_SIZE", "67108864") // 64MB
+	walSegmentSize, err := strconv.ParseInt(walSegmentSizeStr, 10, 64)
+	if err != nil {
+		return nil, fmt.Errorf("config: WAL_SEGMENT_SIZE must be an integer: %w", err)
+	}
+	if walSegmentSize <= 0 {
+		return nil, fmt.Errorf("config: WAL_SEGMENT_SIZE must be > 0")
+	}
+
+	walMaxSegmentsStr := godenv.Get("WAL_MAX_SEGMENTS", "10")
+	walMaxSegments, err := strconv.Atoi(walMaxSegmentsStr)
+	if err != nil {
+		return nil, fmt.Errorf("config: WAL_MAX_SEGMENTS must be an integer: %w", err)
+	}
+	if walMaxSegments <= 0 {
+		return nil, fmt.Errorf("config: WAL_MAX_SEGMENTS must be > 0")
+	}
+
 	return &Config{
 		ServerPort:          port,
 		MaxMessageRetention: maxRetention,
 		LogLevel:            logLevel,
+		StorageMode:         storageMode,
+		WALDir:              walDir,
+		WALSegmentSize:      walSegmentSize,
+		WALMaxSegments:      walMaxSegments,
 	}, nil
 }

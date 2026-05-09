@@ -1,6 +1,6 @@
 // A Topic is the central coordination point between producers and consumers.
 // It owns:
-//   - the message log (via store.MemoryLog)
+//   - the message log (via store.Store)
 //   - the subscriber registry (channels waiting for new messages)
 //   - fan-out logic (getting new messages to the right subscribers)
 //
@@ -79,7 +79,7 @@ type Topic struct {
 	Name string
 
 	// log is the append-only message store. Owned by Topic; never shared.
-	log *store.MemoryLog
+	log store.Store
 
 	// mu protects the subscribers map. We use RWMutex because Subscribe and
 	// Unsubscribe (writes) are rare compared to fan-out reads.
@@ -97,10 +97,11 @@ type Topic struct {
 }
 
 // NewTopic creates an empty topic with the given retention limit.
-func NewTopic(name string, maxRetention int, m *metrics.Metrics) *Topic {
+// m may be nil, used in tests that don't need metrics.
+func NewTopic(name string, s store.Store, m *metrics.Metrics) *Topic {
 	return &Topic{
 		Name:         name,
-		log:          store.NewMemoryLog(maxRetention),
+		log:          s,
 		subscribers:  make(map[string]*Subscriber),
 		groupCursors: make(map[string][]string),
 		m:            m,

@@ -1,28 +1,14 @@
-// The Broker is the single source of truth for all topics in streamq.
-// It owns the topic registry and delegates all per-topic operations to
-// Topic methods.
+// The Broker manages the lifecycle of all topics.
 //
-// Why a separate Broker type instead of package-level functions and a global map?
-// A struct with methods lets us:
-//   1. Inject the broker into API handlers via dependency injection, no
-//      global state, which makes testing trivial (create a new Broker per test).
-//   2. Control access to the topic registry through a single mutex rather
-//      than relying on callers to synchronise themselves.
-//   3. Cleanly carry config (maxRetention) without passing it to every function.
-//
-// The Broker is created once in main.go and passed to the router. It lives
-// for the lifetime of the process.
-//
-// v2 change: Broker now accepts *metrics.Metrics at construction and:
-//   - passes it to each new Topic (for drop/delivery/count instrumentation)
-//   - instruments Publish (MessagesPublishedTotal)
-//   - instruments CommitOffset (ConsumerGroupLag)
-//
-// Why is lag computed in CommitOffset?
-// Lag = latest_offset - committed_offset. The broker is the only place that
-// knows both values simultaneously, it owns the topic (latest offset) and
-// the group registry (committed offset). Computing lag here on every commit
-// keeps the gauge always up to date without a polling goroutine.
+// v3 changes:
+//   - Accepts a StoreFactory function so the correct store backend
+//     (memory or WAL) is created per topic without the broker importing
+//     config directly. Keeps broker decoupled from config.
+//   - CommitOffset is now called explicitly by delivery handlers only when
+//     the subscriber sends an ack (WAL mode), not auto-committed on send.
+//     In memory mode, auto-commit is preserved for backwards compatibility.
+//   - DeleteTopic closes the topic's store (no-op for memory, flushes+closes
+//     file handles for WAL).
 
 package broker
 
@@ -32,46 +18,45 @@ import (
 	"time"
 
 	"github.com/GordenArcher/streamq/metrics"
+	"github.com/GordenArcher/streamq/store"
 )
 
-// Broker manages the lifecycle of all topics and provides the publish/subscribe
-// interface used by HTTP handlers.
+// StoreFactory is a function that creates a new Store for a given topic name.
+// The broker calls it each time a new topic is created.
+//
+// Why a factory function instead of passing a store directly?
+// Each topic needs its own independent store instance (separate file directory
+// for WAL, separate memory slice for MemoryLog). A factory lets the broker
+// create per-topic stores without knowing anything about how they're built,
+// all that logic lives in main.go where config is available.
+type StoreFactory func(topicName string) (store.Store, error)
+
+// Broker manages the lifecycle of all topics.
 type Broker struct {
-	// mu protects the topics map. Topic-level operations (Publish, Subscribe)
-	// use the topic's own lock, so the broker lock is only held during topic
-	// creation and deletion, very short critical sections.
-	mu     sync.RWMutex
-	topics map[string]*Topic
-
-	// groups is the global consumer group registry shared across all topics.
-	// It's owned by the Broker (not individual Topics) because group offset
-	// state should survive a topic being recreated.
-	groups *ConsumerGroupRegistry
-	m      *metrics.Metrics
-
-	// maxRetention is passed to each new Topic at creation time.
-	maxRetention int
+	mu           sync.RWMutex
+	topics       map[string]*Topic
+	groups       *ConsumerGroupRegistry
+	m            *metrics.Metrics
+	storeFactory StoreFactory
 }
 
-// NewBroker creates a ready-to-use Broker with the given per-topic message
-// retention limit. Panics if maxRetention <= 0 (programming error).
+// NewBroker creates a ready-to-use Broker.
+// storeFactory is called for each new topic to create its backing store.
 // m may be nil, metrics calls are nil-guarded throughout.
-func NewBroker(maxRetention int, m *metrics.Metrics) *Broker {
-	if maxRetention <= 0 {
-		panic("broker: maxRetention must be > 0")
+func NewBroker(storeFactory StoreFactory, m *metrics.Metrics) *Broker {
+	if storeFactory == nil {
+		panic("broker: storeFactory cannot be nil")
 	}
 	return &Broker{
 		topics:       make(map[string]*Topic),
 		groups:       NewConsumerGroupRegistry(),
 		m:            m,
-		maxRetention: maxRetention,
+		storeFactory: storeFactory,
 	}
 }
 
-// CreateTopic creates a new topic with the given name.
-// Returns an error if the topic already exists — idempotent creation is
-// a product decision; we choose to surface duplicates as errors so producers
-// don't accidentally publish to unintended topics.
+// CreateTopic creates a new topic, using the storeFactory to initialise
+// its backing store. Returns an error if the topic already exists.
 func (b *Broker) CreateTopic(name string) error {
 	if name == "" {
 		return fmt.Errorf("broker: topic name cannot be empty")
@@ -84,13 +69,20 @@ func (b *Broker) CreateTopic(name string) error {
 		return fmt.Errorf("broker: topic %q already exists", name)
 	}
 
-	b.topics[name] = NewTopic(name, b.maxRetention, b.m)
+	// Create the store for this topic via the injected factory.
+	// For memory mode: creates a new MemoryLog.
+	// For WAL mode: creates/opens the topic's segment directory.
+	s, err := b.storeFactory(name)
+	if err != nil {
+		return fmt.Errorf("broker: create store for topic %q: %w", name, err)
+	}
+
+	b.topics[name] = NewTopic(name, s, b.m)
 	return nil
 }
 
-// DeleteTopic removes a topic and disconnects all its subscribers by closing
-// their channels. Also purges consumer group state for the topic.
-// Returns an error if the topic does not exist.
+// DeleteTopic removes a topic, disconnects all subscribers, and closes
+// the topic's store (flushing and syncing WAL segments if applicable).
 func (b *Broker) DeleteTopic(name string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -100,9 +92,7 @@ func (b *Broker) DeleteTopic(name string) error {
 		return fmt.Errorf("broker: topic %q not found", name)
 	}
 
-	// Unsubscribe everyone, this closes their channels and signals delivery
-	// goroutines to stop. We collect IDs first to avoid mutating the map
-	// while iterating it inside Unsubscribe.
+	// Unsubscribe all active subscribers first.
 	topic.mu.RLock()
 	ids := make([]string, 0, len(topic.subscribers))
 	for id := range topic.subscribers {
@@ -114,35 +104,32 @@ func (b *Broker) DeleteTopic(name string) error {
 		topic.Unsubscribe(id)
 	}
 
-	// Clear the topic message count gauge, topic no longer exists.
+	// Close the store, no-op for memory, flushes+closes file handles for WAL.
+	if err := topic.log.Close(); err != nil {
+		fmt.Printf("broker: close store for topic %q: %v\n", name, err)
+	}
+
 	if b.m != nil {
 		b.m.TopicMessageCount.DeleteLabelValues(name)
 	}
 
-	// Purge consumer group offsets for this topic.
 	b.groups.PurgeTopic(name)
-
 	delete(b.topics, name)
 	return nil
 }
 
 // GetTopic returns the Topic for the given name.
-// The second return value indicates whether the topic was found.
-// Callers should check ok before using the topic.
 func (b *Broker) GetTopic(name string) (*Topic, bool) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-
 	t, ok := b.topics[name]
 	return t, ok
 }
 
-// ListTopics returns a snapshot of stats for all topics.
-// Returns a slice (never nil) so the API can always serialise to [].
+// ListTopics returns a stats snapshot for all topics.
 func (b *Broker) ListTopics() []TopicStats {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-
 	stats := make([]TopicStats, 0, len(b.topics))
 	for _, t := range b.topics {
 		stats = append(stats, t.Stats())
@@ -150,8 +137,7 @@ func (b *Broker) ListTopics() []TopicStats {
 	return stats
 }
 
-// Publish appends a message to the named topic and fans it out to subscribers.
-// Returns the assigned offset.
+// Publish appends a message to the named topic and fans it out.
 func (b *Broker) Publish(topicName string, payload []byte) (int64, error) {
 	topic, ok := b.GetTopic(topicName)
 	if !ok {
@@ -164,16 +150,11 @@ func (b *Broker) Publish(topicName string, payload []byte) (int64, error) {
 		Timestamp: time.Now().UTC(),
 	}
 
-	// Generate a simple unique ID. In production you'd use a UUID library;
-	// for v1 we use a timestamp-based approach via the store's offset.
-	// The offset assigned by topic.Publish becomes the canonical ID reference.
 	offset, err := topic.Publish(msg)
 	if err != nil {
 		return 0, err
 	}
 
-	// Count every successful publish by topic.
-	// This counter is the primary throughput signal on the /metrics endpoint.
 	if b.m != nil {
 		b.m.MessagesPublishedTotal.WithLabelValues(topicName).Inc()
 	}
@@ -182,22 +163,15 @@ func (b *Broker) Publish(topicName string, payload []byte) (int64, error) {
 }
 
 // Subscribe registers a consumer on the named topic.
-// groupID can be empty for broadcast (no group) subscriptions.
-// fromOffset controls replay: pass -1 to start from the tail (live only).
 func (b *Broker) Subscribe(topicName, subscriberID, groupID, protocol string, fromOffset int64) (*Subscriber, error) {
 	topic, ok := b.GetTopic(topicName)
 	if !ok {
 		return nil, fmt.Errorf("broker: topic %q not found", topicName)
 	}
 
-	// If the subscriber is in a group and hasn't specified an explicit offset,
-	// use the group's committed offset so it picks up where the group left off.
-	// This is the core consumer group behaviour: a new instance of a group
-	// member doesn't restart from zero, it continues from the last commit.
 	if groupID != "" && fromOffset < 0 {
 		committed := b.groups.CommittedOffset(topicName, groupID)
 		if committed >= 0 {
-			// Start from the message after the last committed one.
 			fromOffset = committed + 1
 		}
 	}
@@ -205,19 +179,17 @@ func (b *Broker) Subscribe(topicName, subscriberID, groupID, protocol string, fr
 	return topic.Subscribe(subscriberID, groupID, protocol, fromOffset)
 }
 
-// CommitOffset advances the consumer group's committed offset and recalculates
-// the group's lag metric.
-//
-// Lag = latest_offset - committed_offset
-// A lag of 0 means the group is fully caught up.
-// A growing lag is the primary signal that consumers need scaling.
+// CommitOffset advances the consumer group's committed offset and updates
+// the lag metric. Called by delivery handlers:
+//   - SSE: auto-called after each successful send (at-most-once)
+//   - WebSocket: called only when the client sends an explicit ack frame
+//     (at-least-once when used with WAL storage)
 func (b *Broker) CommitOffset(topicName, groupID string, offset int64) {
 	if groupID == "" {
 		return
 	}
 	b.groups.Commit(topicName, groupID, offset)
 
-	// Recalculate and set lag after every commit so the gauge stays current.
 	if b.m != nil {
 		topic, ok := b.GetTopic(topicName)
 		if ok {
@@ -235,11 +207,25 @@ func (b *Broker) CommitOffset(topicName, groupID string, offset int64) {
 }
 
 // Unsubscribe removes a subscriber from a topic.
-// Safe to call even if the topic has been deleted.
 func (b *Broker) Unsubscribe(topicName, subscriberID string) {
 	topic, ok := b.GetTopic(topicName)
 	if !ok {
 		return
 	}
 	topic.Unsubscribe(subscriberID)
+}
+
+// Shutdown gracefully closes all topic stores.
+// Called from main.go on SIGINT/SIGTERM before the process exits.
+// For WAL mode this ensures all buffered writes are flushed and synced
+// to disk before the process dies, prevents data loss on graceful shutdown.
+func (b *Broker) Shutdown() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	for name, topic := range b.topics {
+		if err := topic.log.Close(); err != nil {
+			fmt.Printf("broker: shutdown close store for %q: %v\n", name, err)
+		}
+	}
 }
