@@ -40,7 +40,7 @@ func NewRouter(b *broker.Broker, m *metrics.Metrics) http.Handler {
 	// Instantiate handler structs, injecting the broker.
 	topicHandler := &TopicHandler{broker: b}
 	publishHandler := &PublishHandler{broker: b}
-	subscribeHandler := &SubscribeHandler{broker: b}
+	subscribeHandler := &SubscribeHandler{broker: b, metrics: m}
 	dashboardHandler := &DashboardHandler{broker: b}
 
 	// POST   /topics          → create a topic

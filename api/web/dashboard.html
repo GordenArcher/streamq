@@ -7,7 +7,6 @@
         <script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
         <script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
         <script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
-        <script src="https://cdnjs.cloudflare.com/ajax/libs/recharts/2.8.0/Recharts.min.js"></script>
         <link rel="preconnect" href="https://fonts.googleapis.com" />
         <link
             href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@300;400;500&display=swap"
@@ -38,18 +37,6 @@
                 font-family: "IBM Plex Sans", sans-serif;
                 font-size: 13px;
                 min-height: 100vh;
-            }
-            body::before {
-                content: "";
-                position: fixed;
-                inset: 0;
-                background-image:
-                    linear-gradient(var(--border) 1px, transparent 1px),
-                    linear-gradient(90deg, var(--border) 1px, transparent 1px);
-                background-size: 40px 40px;
-                opacity: 0.3;
-                pointer-events: none;
-                z-index: 0;
             }
             #root {
                 position: relative;
@@ -192,25 +179,6 @@
                 position: relative;
                 overflow: hidden;
             }
-            .stat-card::before {
-                content: "";
-                position: absolute;
-                top: 0;
-                left: 0;
-                right: 0;
-                height: 2px;
-                background: var(--accent);
-                opacity: 0.6;
-            }
-            .stat-card.warn::before {
-                background: var(--warn);
-            }
-            .stat-card.danger::before {
-                background: var(--danger);
-            }
-            .stat-card.blue::before {
-                background: var(--blue);
-            }
             .stat-label {
                 font-size: 10px;
                 color: var(--muted);
@@ -318,7 +286,50 @@
             }
 
             .chart-wrap {
-                padding: 16px 8px 8px;
+                padding: 16px 18px 12px;
+            }
+            .chart-canvas-shell {
+                position: relative;
+                width: 100%;
+            }
+            .chart-canvas {
+                width: 100%;
+                display: block;
+            }
+            .chart-tooltip {
+                position: absolute;
+                z-index: 5;
+                min-width: 150px;
+                padding: 9px 10px;
+                border: 1px solid var(--border-hi);
+                border-radius: 6px;
+                background: #0d1015f2;
+                box-shadow: 0 8px 24px #0008;
+                pointer-events: none;
+                transform: translate(10px, -50%);
+            }
+            .chart-tooltip-title {
+                font-family: "IBM Plex Mono", monospace;
+                font-size: 11px;
+                color: #fff;
+                margin-bottom: 6px;
+            }
+            .chart-tooltip-row {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 14px;
+                font-family: "IBM Plex Mono", monospace;
+                font-size: 11px;
+                color: var(--text);
+                line-height: 1.6;
+            }
+            .chart-tooltip-dot {
+                display: inline-block;
+                width: 7px;
+                height: 7px;
+                border-radius: 50%;
+                margin-right: 6px;
             }
 
             .feed-wrap {
@@ -459,15 +470,6 @@
         <div id="root"></div>
         <script type="text/babel">
             const { useState, useEffect, useRef, useCallback } = React;
-            const {
-                BarChart,
-                Bar,
-                XAxis,
-                YAxis,
-                Tooltip,
-                ResponsiveContainer,
-                Cell,
-            } = Recharts;
 
             const BASE = window.location.origin;
 
@@ -514,6 +516,12 @@
                 { id: "groups", icon: "◎", label: "Lag" },
                 { id: "live", icon: "◉", label: "Live Feed" },
             ];
+            const TAB_IDS = new Set(TABS.map((t) => t.id));
+
+            function tabFromHash() {
+                const id = window.location.hash.replace("#", "");
+                return TAB_IDS.has(id) ? id : "overview";
+            }
 
             function Sidebar({ tab, setTab, online }) {
                 return (
@@ -552,6 +560,358 @@
                         <div className="stat-label">{label}</div>
                         <div className="stat-value">{value ?? "—"}</div>
                         {delta && <div className="stat-delta">{delta}</div>}
+                    </div>
+                );
+            }
+
+            function CanvasBarChart({
+                data,
+                series,
+                labelKey,
+                orientation = "vertical",
+                height = 220,
+            }) {
+                const canvasRef = useRef(null);
+                const shellRef = useRef(null);
+                const hitBoxesRef = useRef([]);
+                const animationRef = useRef(0);
+                const [size, setSize] = useState({ width: 0, height });
+                const [tooltip, setTooltip] = useState(null);
+
+                const formatValue = (value) =>
+                    Number.isFinite(value) ? value.toLocaleString() : value;
+
+                const getColor = (s, datum, value) =>
+                    typeof s.color === "function"
+                        ? s.color(value, datum)
+                        : s.color;
+
+                const niceMax = (value) => {
+                    if (!value || value <= 0) return 1;
+                    const exp = Math.floor(Math.log10(value));
+                    const base = Math.pow(10, exp);
+                    const unit = value / base;
+                    const nice =
+                        unit <= 1 ? 1 : unit <= 2 ? 2 : unit <= 5 ? 5 : 10;
+                    return nice * base;
+                };
+
+                const truncate = (ctx, text, maxWidth) => {
+                    const str = String(text ?? "");
+                    if (ctx.measureText(str).width <= maxWidth) return str;
+                    let out = str;
+                    while (
+                        out.length > 1 &&
+                        ctx.measureText(out + "...").width > maxWidth
+                    ) {
+                        out = out.slice(0, -1);
+                    }
+                    return out + "...";
+                };
+
+                const roundRect = (ctx, x, y, w, h, r) => {
+                    const radius = Math.min(r, Math.abs(w) / 2, Math.abs(h) / 2);
+                    ctx.beginPath();
+                    ctx.moveTo(x + radius, y);
+                    ctx.lineTo(x + w - radius, y);
+                    ctx.quadraticCurveTo(x + w, y, x + w, y + radius);
+                    ctx.lineTo(x + w, y + h - radius);
+                    ctx.quadraticCurveTo(x + w, y + h, x + w - radius, y + h);
+                    ctx.lineTo(x + radius, y + h);
+                    ctx.quadraticCurveTo(x, y + h, x, y + h - radius);
+                    ctx.lineTo(x, y + radius);
+                    ctx.quadraticCurveTo(x, y, x + radius, y);
+                    ctx.closePath();
+                    ctx.fill();
+                };
+
+                const draw = useCallback(
+                    (progress = 1) => {
+                        const canvas = canvasRef.current;
+                        if (!canvas || size.width <= 0) return;
+
+                        const dpr = window.devicePixelRatio || 1;
+                        const width = size.width;
+                        canvas.width = Math.floor(width * dpr);
+                        canvas.height = Math.floor(height * dpr);
+                        canvas.style.height = `${height}px`;
+
+                        const ctx = canvas.getContext("2d");
+                        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+                        ctx.clearRect(0, 0, width, height);
+                        ctx.font = '11px "IBM Plex Mono", monospace';
+                        ctx.textBaseline = "middle";
+
+                        const values = data.flatMap((d) =>
+                            series.map((s) => Number(d[s.key]) || 0),
+                        );
+                        const maxValue = niceMax(Math.max(...values, 1) * 1.08);
+                        const hitBoxes = [];
+
+                        ctx.strokeStyle = "#1e2330";
+                        ctx.fillStyle = "#4a5168";
+                        ctx.lineWidth = 1;
+
+                        if (orientation === "horizontal") {
+                            const pad = {
+                                left: Math.min(170, Math.max(98, width * 0.28)),
+                                right: 28,
+                                top: 18,
+                                bottom: 28,
+                            };
+                            const plotW = width - pad.left - pad.right;
+                            const plotH = height - pad.top - pad.bottom;
+                            const rows = Math.max(data.length, 1);
+                            const rowH = plotH / rows;
+                            const barH = Math.min(18, Math.max(8, rowH * 0.48));
+
+                            for (let i = 0; i <= 4; i++) {
+                                const x = pad.left + (plotW * i) / 4;
+                                ctx.beginPath();
+                                ctx.moveTo(x, pad.top);
+                                ctx.lineTo(x, pad.top + plotH);
+                                ctx.stroke();
+                                ctx.fillText(
+                                    formatValue(Math.round((maxValue * i) / 4)),
+                                    x - 8,
+                                    pad.top + plotH + 18,
+                                );
+                            }
+
+                            data.forEach((d, i) => {
+                                const y = pad.top + i * rowH + rowH / 2;
+                                const label = truncate(
+                                    ctx,
+                                    d[labelKey],
+                                    pad.left - 22,
+                                );
+                                ctx.fillStyle = "#c8d0e0";
+                                ctx.textAlign = "right";
+                                ctx.fillText(label, pad.left - 12, y);
+
+                                const s = series[0];
+                                const value = Number(d[s.key]) || 0;
+                                const barW =
+                                    (value / maxValue) * plotW * progress;
+                                ctx.fillStyle = getColor(s, d, value);
+                                roundRect(
+                                    ctx,
+                                    pad.left,
+                                    y - barH / 2,
+                                    Math.max(barW, value > 0 ? 2 : 0),
+                                    barH,
+                                    4,
+                                );
+
+                                hitBoxes.push({
+                                    x: pad.left,
+                                    y: y - rowH / 2,
+                                    w: Math.max(plotW, 1),
+                                    h: rowH,
+                                    title: d[labelKey],
+                                    rows: [
+                                        {
+                                            name: s.name,
+                                            value,
+                                            color: getColor(s, d, value),
+                                        },
+                                    ],
+                                });
+                            });
+                        } else {
+                            const pad = {
+                                left: 48,
+                                right: 18,
+                                top: 14,
+                                bottom: 38,
+                            };
+                            const plotW = width - pad.left - pad.right;
+                            const plotH = height - pad.top - pad.bottom;
+                            const groups = Math.max(data.length, 1);
+                            const groupW = plotW / groups;
+                            const gap = 4;
+                            const maxBarW = 18;
+                            const barW = Math.max(
+                                4,
+                                Math.min(
+                                    maxBarW,
+                                    (groupW * 0.62 -
+                                        gap * (series.length - 1)) /
+                                        series.length,
+                                ),
+                            );
+                            const totalBarW =
+                                barW * series.length +
+                                gap * (series.length - 1);
+
+                            ctx.textAlign = "right";
+                            for (let i = 0; i <= 4; i++) {
+                                const y = pad.top + plotH - (plotH * i) / 4;
+                                ctx.beginPath();
+                                ctx.moveTo(pad.left, y);
+                                ctx.lineTo(pad.left + plotW, y);
+                                ctx.stroke();
+                                ctx.fillStyle = "#4a5168";
+                                ctx.fillText(
+                                    formatValue(Math.round((maxValue * i) / 4)),
+                                    pad.left - 10,
+                                    y,
+                                );
+                            }
+
+                            data.forEach((d, i) => {
+                                const groupX = pad.left + i * groupW;
+                                const centerX = groupX + groupW / 2;
+                                const label = truncate(
+                                    ctx,
+                                    d[labelKey],
+                                    Math.max(34, groupW - 8),
+                                );
+                                ctx.fillStyle = "#4a5168";
+                                ctx.textAlign = "center";
+                                ctx.fillText(
+                                    label,
+                                    centerX,
+                                    pad.top + plotH + 22,
+                                );
+
+                                const rows = [];
+                                series.forEach((s, si) => {
+                                    const value = Number(d[s.key]) || 0;
+                                    const barH =
+                                        (value / maxValue) * plotH * progress;
+                                    const x =
+                                        centerX -
+                                        totalBarW / 2 +
+                                        si * (barW + gap);
+                                    const y = pad.top + plotH - barH;
+                                    const color = getColor(s, d, value);
+
+                                    ctx.fillStyle = color;
+                                    roundRect(
+                                        ctx,
+                                        x,
+                                        y,
+                                        barW,
+                                        Math.max(barH, value > 0 ? 2 : 0),
+                                        4,
+                                    );
+                                    rows.push({ name: s.name, value, color });
+                                });
+
+                                hitBoxes.push({
+                                    x: groupX,
+                                    y: pad.top,
+                                    w: groupW,
+                                    h: plotH,
+                                    title: d[labelKey],
+                                    rows,
+                                });
+                            });
+                        }
+
+                        hitBoxesRef.current = hitBoxes;
+                    },
+                    [data, series, labelKey, orientation, size.width, height],
+                );
+
+                useEffect(() => {
+                    const shell = shellRef.current;
+                    if (!shell) return;
+
+                    const updateSize = () => {
+                        const rect = shell.getBoundingClientRect();
+                        setSize({ width: rect.width, height });
+                    };
+
+                    updateSize();
+                    const observer = new ResizeObserver(updateSize);
+                    observer.observe(shell);
+                    return () => observer.disconnect();
+                }, [height]);
+
+                useEffect(() => {
+                    cancelAnimationFrame(animationRef.current);
+                    const started = performance.now();
+                    const duration = 700;
+
+                    const tick = (now) => {
+                        const elapsed = Math.min((now - started) / duration, 1);
+                        const eased = 1 - Math.pow(1 - elapsed, 3);
+                        draw(eased);
+                        if (elapsed < 1) {
+                            animationRef.current = requestAnimationFrame(tick);
+                        }
+                    };
+
+                    animationRef.current = requestAnimationFrame(tick);
+                    return () => cancelAnimationFrame(animationRef.current);
+                }, [draw]);
+
+                const handleMove = (e) => {
+                    const canvas = canvasRef.current;
+                    if (!canvas) return;
+                    const rect = canvas.getBoundingClientRect();
+                    const x = e.clientX - rect.left;
+                    const y = e.clientY - rect.top;
+                    const hit = hitBoxesRef.current.find(
+                        (box) =>
+                            x >= box.x &&
+                            x <= box.x + box.w &&
+                            y >= box.y &&
+                            y <= box.y + box.h,
+                    );
+
+                    if (!hit) {
+                        setTooltip(null);
+                        return;
+                    }
+
+                    setTooltip({
+                        x: Math.min(x, Math.max(0, size.width - 180)),
+                        y,
+                        ...hit,
+                    });
+                };
+
+                return (
+                    <div className="chart-canvas-shell" ref={shellRef}>
+                        <canvas
+                            className="chart-canvas"
+                            ref={canvasRef}
+                            onMouseMove={handleMove}
+                            onMouseLeave={() => setTooltip(null)}
+                        />
+                        {tooltip && (
+                            <div
+                                className="chart-tooltip"
+                                style={{
+                                    left: tooltip.x,
+                                    top: tooltip.y,
+                                }}
+                            >
+                                <div className="chart-tooltip-title">
+                                    {tooltip.title}
+                                </div>
+                                {tooltip.rows.map((row) => (
+                                    <div
+                                        className="chart-tooltip-row"
+                                        key={row.name}
+                                    >
+                                        <span>
+                                            <span
+                                                className="chart-tooltip-dot"
+                                                style={{
+                                                    background: row.color,
+                                                }}
+                                            ></span>
+                                            {row.name}
+                                        </span>
+                                        <strong>{formatValue(row.value)}</strong>
+                                    </div>
+                                ))}
+                            </div>
+                        )}
                     </div>
                 );
             }
@@ -655,57 +1015,23 @@
                                     </span>
                                 </div>
                                 <div className="chart-wrap">
-                                    <ResponsiveContainer
-                                        width="100%"
-                                        height={200}
-                                    >
-                                        <BarChart data={pubByTopic} barGap={4}>
-                                            <XAxis
-                                                dataKey="name"
-                                                tick={{
-                                                    fill: "#4a5168",
-                                                    fontSize: 11,
-                                                    fontFamily: "IBM Plex Mono",
-                                                }}
-                                                axisLine={false}
-                                                tickLine={false}
-                                            />
-                                            <YAxis
-                                                tick={{
-                                                    fill: "#4a5168",
-                                                    fontSize: 11,
-                                                    fontFamily: "IBM Plex Mono",
-                                                }}
-                                                axisLine={false}
-                                                tickLine={false}
-                                            />
-                                            <Tooltip
-                                                contentStyle={{
-                                                    background: "#111419",
-                                                    border: "1px solid #1e2330",
-                                                    borderRadius: 6,
-                                                    fontFamily: "IBM Plex Mono",
-                                                    fontSize: 12,
-                                                }}
-                                                labelStyle={{
-                                                    color: "#c8d0e0",
-                                                }}
-                                                itemStyle={{ color: "#c8d0e0" }}
-                                            />
-                                            <Bar
-                                                dataKey="published"
-                                                fill="#00e5a0"
-                                                radius={[3, 3, 0, 0]}
-                                                name="Published"
-                                            />
-                                            <Bar
-                                                dataKey="delivered"
-                                                fill="#3d8ef8"
-                                                radius={[3, 3, 0, 0]}
-                                                name="Delivered"
-                                            />
-                                        </BarChart>
-                                    </ResponsiveContainer>
+                                    <CanvasBarChart
+                                        data={pubByTopic}
+                                        labelKey="name"
+                                        height={220}
+                                        series={[
+                                            {
+                                                key: "published",
+                                                name: "Published",
+                                                color: "#00e5a0",
+                                            },
+                                            {
+                                                key: "delivered",
+                                                name: "Delivered",
+                                                color: "#3d8ef8",
+                                            },
+                                        ]}
+                                    />
                                 </div>
                             </div>
                         )}
@@ -882,73 +1208,24 @@
                                         </span>
                                     </div>
                                     <div className="chart-wrap">
-                                        <ResponsiveContainer
-                                            width="100%"
-                                            height={220}
-                                        >
-                                            <BarChart
-                                                data={lagData}
-                                                layout="vertical"
-                                                barSize={16}
-                                            >
-                                                <XAxis
-                                                    type="number"
-                                                    tick={{
-                                                        fill: "#4a5168",
-                                                        fontSize: 11,
-                                                        fontFamily:
-                                                            "IBM Plex Mono",
-                                                    }}
-                                                    axisLine={false}
-                                                    tickLine={false}
-                                                />
-                                                <YAxis
-                                                    type="category"
-                                                    dataKey="key"
-                                                    width={160}
-                                                    tick={{
-                                                        fill: "#c8d0e0",
-                                                        fontSize: 11,
-                                                        fontFamily:
-                                                            "IBM Plex Mono",
-                                                    }}
-                                                    axisLine={false}
-                                                    tickLine={false}
-                                                />
-                                                <Tooltip
-                                                    contentStyle={{
-                                                        background: "#111419",
-                                                        border: "1px solid #1e2330",
-                                                        borderRadius: 6,
-                                                        fontFamily:
-                                                            "IBM Plex Mono",
-                                                        fontSize: 12,
-                                                    }}
-                                                    labelStyle={{
-                                                        color: "#c8d0e0",
-                                                    }}
-                                                />
-                                                <Bar
-                                                    dataKey="lag"
-                                                    name="Lag"
-                                                    radius={[0, 3, 3, 0]}
-                                                >
-                                                    {lagData.map((entry, i) => (
-                                                        <Cell
-                                                            key={i}
-                                                            fill={
-                                                                entry.lag === 0
-                                                                    ? "#00e5a0"
-                                                                    : entry.lag <
-                                                                        10
-                                                                      ? "#f5a623"
-                                                                      : "#ff4757"
-                                                            }
-                                                        />
-                                                    ))}
-                                                </Bar>
-                                            </BarChart>
-                                        </ResponsiveContainer>
+                                        <CanvasBarChart
+                                            data={lagData}
+                                            labelKey="key"
+                                            orientation="horizontal"
+                                            height={240}
+                                            series={[
+                                                {
+                                                    key: "lag",
+                                                    name: "Lag",
+                                                    color: (value) =>
+                                                        value === 0
+                                                            ? "#00e5a0"
+                                                            : value < 10
+                                                              ? "#f5a623"
+                                                              : "#ff4757",
+                                                },
+                                            ]}
+                                        />
                                     </div>
                                 </div>
 
@@ -1177,10 +1454,17 @@
             // ── Root app ──────────────────────────────────────────────────────────────────
 
             function App() {
-                const [tab, setTab] = useState("overview");
+                const [tab, setTabState] = useState(tabFromHash);
                 const [topics, setTopics] = useState([]);
                 const [prom, setProm] = useState({});
                 const [online, setOnline] = useState(true);
+
+                const setTab = useCallback((nextTab) => {
+                    setTabState(nextTab);
+                    if (window.location.hash !== `#${nextTab}`) {
+                        window.history.replaceState(null, "", `#${nextTab}`);
+                    }
+                }, []);
 
                 const reload = useCallback(async () => {
                     try {
@@ -1202,6 +1486,13 @@
                     const id = setInterval(reload, 3000);
                     return () => clearInterval(id);
                 }, [reload]);
+
+                useEffect(() => {
+                    const syncTab = () => setTabState(tabFromHash());
+                    window.addEventListener("hashchange", syncTab);
+                    return () =>
+                        window.removeEventListener("hashchange", syncTab);
+                }, []);
 
                 return (
                     <div className="shell">

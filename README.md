@@ -1,6 +1,6 @@
 # streamq
 
-A lightweight, in-memory message broker with real-time WebSocket and SSE delivery, Prometheus metrics, and a live dashboard. Built in Go.
+A lightweight message broker with in-memory or WAL-backed storage, real-time WebSocket and SSE delivery, Prometheus metrics, and a live dashboard. Built in Go.
 
 Built as a learning project to deeply understand pub/sub internals, Go concurrency primitives, streaming protocols, and production observability patterns.
 
@@ -13,9 +13,11 @@ Built as a learning project to deeply understand pub/sub internals, Go concurren
 - **Consumers** — subscribe via WebSocket or SSE; choose between broadcast or consumer group delivery
 - **Consumer groups** — multiple consumers in a group split the message load (one message → one consumer); independent groups each get every message
 - **Replay** — reconnecting consumers can resume from any retained offset
-- **Retention** — configurable per-process message retention cap with ring-buffer eviction
+- **Retention** — bounded message retention through memory caps or WAL segment rotation
 - **Metrics** — Prometheus-compatible `/metrics` endpoint with per-topic publish/delivery/drop counters, active subscriber gauges, consumer group lag, and Go runtime stats
-- **Dashboard** — embedded single-file React dashboard served at `/dashboard`; no build step, baked into the binary via `go:embed`
+- **Dashboard** — embedded single-file React dashboard served at `/dashboard`, with smooth custom canvas charts and no frontend build step
+
+![streamq dashboard overview](docs/dashboard-overview.png)
 
 ---
 
@@ -27,8 +29,8 @@ Built as a learning project to deeply understand pub/sub internals, Go concurren
                     │                                       │
   POST /publish ───►│  topic.Publish(msg)                  │
                     │       │                               │
-                    │       ├── append to MemoryLog        │
-                    │       │       (assigns offset)        │
+                    │       ├── append to Store            │
+                    │       │  (MemoryLog or WALStore)      │
                     │       │                               │
                     │       └── fan-out to subscribers      │
                     │               │                       │
@@ -54,7 +56,7 @@ Built as a learning project to deeply understand pub/sub internals, Go concurren
 |---------|---------------|
 | `config` | Load `.env` via godenv, validate at startup |
 | `broker` | Topic registry, publish, fan-out, consumer group state, metrics instrumentation |
-| `store` | Append-only in-memory log with offset tracking and ring-buffer eviction |
+| `store` | Append-only memory and WAL-backed logs with offset replay and bounded retention |
 | `delivery` | WebSocket and SSE long-lived connection handlers with delivery metrics |
 | `api` | HTTP handlers, route registration, JSON envelope, embedded dashboard |
 | `metrics` | Prometheus registry and all metric definitions |
@@ -114,6 +116,27 @@ Lag is recomputed on every `CommitOffset` call: `lag = latest_offset − committ
 ### Embedded dashboard via `go:embed`
 
 `dashboard.html` is baked into the binary at compile time using `//go:embed`. The final Docker image has no external static files — the dashboard ships with the exact version of the broker that serves it. No web server config, no volume mounts.
+
+The dashboard keeps the runtime lightweight: React handles view state and polling, while the overview and consumer-lag charts are drawn directly on `<canvas>` with requestAnimationFrame animations. There is no bundled frontend app and no charting dependency to build or ship.
+
+Dashboard tabs are hash-addressable for direct links and screenshot capture.
+
+<details>
+<summary>Dashboard tab screenshots</summary>
+
+### Overview
+![Overview dashboard](docs/dashboard-overview.png)
+
+### Topics
+![Topics dashboard](docs/dashboard-topics.png)
+
+### Lag
+![Lag dashboard](docs/dashboard-lag.png)
+
+### Live Feed
+![Live feed dashboard](docs/dashboard-live.png)
+
+</details>
 
 ---
 
@@ -225,7 +248,7 @@ go test ./... -race -v
 
 | Package | Coverage |
 |---------|----------|
-| `store` | Sequential offsets, ring-buffer eviction, offset accounting after eviction, Since() edge cases, concurrent reads/writes |
+| `store` | Sequential offsets, memory eviction, WAL persistence, segment rotation, Since() edge cases, concurrent reads/writes |
 | `broker/topic` | Subscribe replay, tail start, Unsubscribe channel close, broadcast fan-out, consumer group delivery, group + ungrouped coexistence, concurrent publish/subscribe |
 | `broker/consumer_group` | Unknown group sentinel, commit/read, monotonic advance, topic isolation, PurgeTopic, concurrent access |
 
@@ -238,7 +261,11 @@ All config is loaded from `.env` via [godenv](https://github.com/GordenArcher/go
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `SERVER_PORT` | `8080` | TCP port to listen on |
-| `MAX_MESSAGE_RETENTION` | `1000` | Max messages per topic before eviction |
+| `MAX_MESSAGE_RETENTION` | `1000` | Max messages per topic before eviction in memory mode |
+| `STORAGE_MODE` | `memory` | Storage backend: `memory` or `wal` |
+| `WAL_DIR` | `./data` | Root directory for WAL segment files |
+| `WAL_SEGMENT_SIZE` | `67108864` | Bytes per WAL segment before rotation |
+| `WAL_MAX_SEGMENTS` | `10` | Max retained WAL segments per topic |
 | `LOG_LEVEL` | `info` | Log verbosity: `debug`, `info`, `warn`, `error` |
 
 ---
@@ -249,9 +276,9 @@ All config is loaded from `.env` via [godenv](https://github.com/GordenArcher/go
 - [x] WebSocket + SSE delivery
 - [x] Consumer groups with round-robin delivery
 - [x] Prometheus metrics + `/metrics` endpoint
-- [x] Embedded React dashboard (`/dashboard`)
-- [ ] Disk-backed message log (WAL)
-- [ ] Explicit consumer acknowledgements over WebSocket
+- [x] Embedded React dashboard (`/dashboard`) with custom canvas charts
+- [x] Disk-backed message log (WAL)
+- [x] Explicit consumer acknowledgements over WebSocket
 - [ ] Per-topic retention policies (TTL-based)
 - [ ] Partitions + parallel consumer groups
 
@@ -259,7 +286,7 @@ All config is loaded from `.env` via [godenv](https://github.com/GordenArcher/go
 
 ## Built with
 
-- [Go 1.22](https://go.dev) — stdlib `net/http` for routing
+- [Go 1.25](https://go.dev) — stdlib `net/http` for routing
 - [gorilla/websocket](https://github.com/gorilla/websocket) — WebSocket upgrade and framing
 - [prometheus/client_golang](https://github.com/prometheus/client_golang) — Prometheus metrics
 - [godenv](https://github.com/GordenArcher/godenv) — zero-dependency env loader
